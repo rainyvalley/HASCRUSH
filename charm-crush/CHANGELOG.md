@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.110] - 2026-11-30
+
+### Build
+
+- Automatic version bump for build `3edb325`.
+- crush 0.102.0 -> 0.104.0
+
 ## [1.0.109] - 2026-11-23
 
 ### Build
