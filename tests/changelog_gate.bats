@@ -42,3 +42,20 @@ teardown() { rm -rf "$TMP"; }
   run "$GATE" "$TMP/config.yaml" "$TMP/CHANGELOG.md"
   [ "$status" -eq 1 ]
 }
+
+@test "the shared version grammar (version_line.py) accepts quotes as optional" {
+  # REUSE-6: bump_version.py used to require double quotes while this gate
+  # accepted them optionally, so a bare version could be bumped/gated
+  # inconsistently. Both now read the same regex.
+  printf '## [Unreleased]\n\n## [1.2.3] - 2026-01-02\n' > "$TMP/CHANGELOG.md"
+  for v in 'version: 1.2.3' "version: '1.2.3'" 'version: "1.2.3"' 'version:   1.2.3   '; do
+    printf 'name: x\n%s\n' "$v" > "$TMP/config.yaml"
+    run "$GATE" "$TMP/config.yaml" "$TMP/CHANGELOG.md"
+    [ "$status" -eq 0 ]
+  done
+  run python3 "$ROOT/.github/scripts/version_line.py" "$TMP/config.yaml"
+  [ "$output" = "1.2.3" ]
+  printf 'name: x\nversion: 1.2\n' > "$TMP/config.yaml"
+  run python3 "$ROOT/.github/scripts/version_line.py" "$TMP/config.yaml"
+  [ "$status" -ne 0 ]
+}

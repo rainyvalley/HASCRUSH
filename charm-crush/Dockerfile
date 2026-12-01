@@ -26,8 +26,6 @@ RUN apk add --no-cache \
     curl \
     git \
     jq \
-    nodejs \
-    npm \
     openssh-client \
     libstdc++ \
     ncurses \

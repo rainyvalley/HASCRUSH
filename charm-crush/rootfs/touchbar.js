@@ -426,7 +426,12 @@
     if (!t || !t.buffer || !t.buffer.active) return '';
     var buf = t.buffer.active;
     var lines = [];
-    for (var i = 0; i < buf.length; i++) {
+    /* Only the visible viewport: a long scrollback would otherwise be copied
+     * and held in memory on every call. */
+    var start = buf.viewportY || 0;
+    var end = t.rows ? start + t.rows : buf.length;
+    if (end > buf.length) end = buf.length;
+    for (var i = start; i < end; i++) {
       var ln = buf.getLine(i);
       lines.push(ln ? ln.translateToString(true) : '');
     }
@@ -588,7 +593,6 @@
     if (document.getElementById('hassbar')) return;
     if (!isTouchView()) return;
     injectCss();
-    document.documentElement.style.setProperty('--hassbar-h', BAR_H + 'px');
     var bar = document.createElement('div');
     bar.id = 'hassbar';
     var els = {};

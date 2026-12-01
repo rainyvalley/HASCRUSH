@@ -17,6 +17,8 @@ import re
 import subprocess
 import sys
 
+import version_line
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CONFIG = os.path.join(ROOT, "charm-crush", "config.yaml")
 CHANGELOG = os.path.join(ROOT, "charm-crush", "CHANGELOG.md")
@@ -28,10 +30,12 @@ def main():
         ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True).strip()
 
     text = open(CONFIG, encoding="utf-8").read()
-    m = re.search(r'^version: "(\d+)\.(\d+)\.(\d+)"$', text, re.M)
-    if not m:
+    # version_line.py is the single grammar shared with check_changelog.sh.
+    m = version_line.find_version(text)
+    current = version_line.get_version(text)
+    if m is None or current is None:
         sys.exit("config.yaml has no semver version: line")
-    major, minor, patch = (int(g) for g in m.groups())
+    major, minor, patch = (int(part) for part in current.split("."))
     new = "%d.%d.%d" % (major, minor, patch + 1)
     text = text[:m.start()] + 'version: "%s"' % new + text[m.end():]
     open(CONFIG, "w", encoding="utf-8").write(text)

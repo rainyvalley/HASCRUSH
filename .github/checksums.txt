@@ -1,0 +1,12 @@
+# Pinned SHA-256 values for every tool CI downloads (SEC-5).
+#
+# The validate job used to fetch each tool's checksum from the SAME release it
+# was downloading, so a compromised release could supply a matching pair and
+# the check verified nothing. These hashes are computed once from the pinned
+# release assets and committed here; a version bump updates the URL in
+# .github/workflows/ci.yml AND the line below, and a mismatch fails the build
+# (sha256sum -c) instead of silently trusting the download.
+#
+# format: <sha256>  <asset filename>
+56de6d5e5ec427e17b74fa48d51271c7fc0d61244bf5c90e828aab8362d55010  hadolint-Linux-x86_64
+023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  actionlint_1.7.7_linux_amd64.tar.gz

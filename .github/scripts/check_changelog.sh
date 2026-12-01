@@ -10,7 +10,11 @@ changelog=${2:-charm-crush/CHANGELOG.md}
 [ -f "$config" ] || { echo "::error::$config not found"; exit 1; }
 [ -f "$changelog" ] || { echo "::error::$changelog not found"; exit 1; }
 
-version=$(sed -n 's/^version: *"\{0,1\}\([^"[:space:]]*\)"\{0,1\} *$/\1/p' "$config" | head -n1)
+# The version grammar is shared with bump_version.py (version_line.py), so a
+# config value that one script accepts is never invisible to the other.
+here=$(cd "$(dirname "$0")" && pwd)
+version=$(python3 "$here/version_line.py" "$config") || {
+  echo "::error::$config has no version: line (semver, quotes optional)"; exit 1; }
 [ -n "$version" ] || { echo "::error::$config has no version: line"; exit 1; }
 
 rc=0

@@ -75,3 +75,22 @@ EOF
   ! grep -qF 'mem0' "$crushrc"
   grep -qF 'model large glm' "$crushrc"
 }
+@test "mcp_remove treats 'backslash + trailing spaces' as a continuation" {
+  # stripping ONE trailing space left '\ ' in place, so the continuation was
+  # orphaned and the entry's remaining lines stayed behind as junk bash
+  printf 'mcp add cad --type stdio \\\n  --args TCP:192.0.2.7:3010 \\  \n  --timeout 20\nmodel large glm\n' > "$crushrc"
+  mcp_remove cad
+  # `! grep` is a no-op under bats' errexit, so assert on the count
+  [ "$(grep -cE 'mcp add|--args|--timeout|TCP:192' "$crushrc")" -eq 0 ]
+  grep -qxF 'model large glm' "$crushrc"
+}
+
+@test "mcp_remove leaves the crushrc intact, fails, and removes its temp file when it cannot stage" {
+  printf 'mcp add x --type http --url "http://m"\nmodel large glm\n' > "$crushrc"
+  mkdir "$crushrc.new"          # cp onto a directory must fail
+  run mcp_remove x
+  [ "$status" -ne 0 ]
+  [ "$(cat "$crushrc")" = 'mcp add x --type http --url "http://m"
+model large glm' ]
+  [ ! -e "/tmp/mcp_remove.$$" ]
+}

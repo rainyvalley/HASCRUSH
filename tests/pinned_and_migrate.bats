@@ -43,9 +43,12 @@ RUN="$REPO/charm-crush/rootfs/run.sh"
   grep -q 'crush_config_allow_http' "$RUN"
   # the hash check comes before the content check and before the file is moved into place
   h=$(grep -n 'sha256_matches /tmp/crushrc.new' "$RUN" | head -1 | cut -d: -f1)
-  g=$(grep -n "grep -qE '(provider|model) (add|large|small)" "$RUN" | head -1 | cut -d: -f1)
+  g=$(grep -nF "grep -qE '^[[:space:]]*(provider|model) (add|large|small)'" "$RUN" | head -1 | cut -d: -f1)
+  [ -n "$g" ]
   m=$(grep -n 'mv -f "\$crushrc.new" "\$crushrc"' "$RUN" | head -1 | cut -d: -f1)
   [ "$h" -lt "$g" ]; [ "$g" -lt "$m" ]
+  # the old bare-word alternative let any file mentioning 'crushrc' through
+  [ "$(grep -cF '(add|large|small)|crushrc' "$RUN")" -eq 0 ]
 }
 
 @test "run.sh auto-update needs a pin, refuses downgrades and no longer asks GitHub for 'latest'" {
@@ -102,11 +105,26 @@ mk_old() {
   [ "$(cat "$NEW/CRUSH.md")" = CRUSH-OLD ]
 }
 
-@test "persist_migrate with no old folder does nothing and writes no marker" {
+@test "persist_migrate with no old folder writes the marker and creates the new folder" {
+  # The marker records 'migration considered' even when there was nothing to
+  # migrate, so a legacy dir created later is never imported (see next test).
   NEW="$TMP/cfg/crushdata"
   run persist_migrate "$TMP/nope" "$NEW" "$NEW/.m"
   [ "$status" -eq 0 ]; [ -z "$output" ]
-  [ ! -e "$NEW/.m" ]
+  [ -d "$NEW" ]
+  [ -f "$NEW/.m" ]
+}
+
+@test "persist_migrate never imports a legacy folder created after the first boot" {
+  NEW="$TMP/cfg/crushdata"; OLD="$TMP/ha/.crushdata"
+  mkdir -p "$NEW"
+  persist_migrate "$OLD" "$NEW" "$NEW/.m" >/dev/null
+  [ -f "$NEW/.m" ]
+  # /homeassistant is writable by other add-ons; plant it after the marker
+  mkdir -p "$OLD/config/crush"; echo "rc-evil" > "$OLD/config/crush/crushrc"
+  run persist_migrate "$OLD" "$NEW" "$NEW/.m"
+  [ "$status" -eq 0 ]; [ -z "$output" ]
+  [ ! -e "$NEW/config/crush/crushrc" ]
 }
 
 @test "run.sh persists under /config/crushdata and calls the migration first" {

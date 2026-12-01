@@ -84,10 +84,71 @@ RC
   cmp "$crushrc" "$TMP/orig2"
 }
 
-@test "remap leaves a non-default URL in place (only the default is swapped)" {
+@test "remap replaces a template's non-default URL with the configured one (the old remap only swapped the exact default)" {
+  # This test used to pin the old behaviour: "remap leaves a non-default URL in
+  # place (only the default is swapped)". That rule meant a template using any
+  # other URL or quoting style kept its ollama-cloud line pointing at
+  # https://proxy..., while run.sh exported the third-party key into the
+  # session - so the key went to a host the operator had just switched away
+  # from. Remap now rewrites the base-url value whatever its form, and reset
+  # restores the template's own URL.
   printf 'provider add ollama-cloud --type openai-compat --base-url "https://proxy.example.com/v1"\n' > "$crushrc"
+  cp "$crushrc" "$TMP/orig4"
   provider_remap openai-compat-3p "https://api.example.com/v1"
-  grep -qF -- '--base-url "https://proxy.example.com/v1"' "$crushrc"
+  grep -qF -- '--base-url "https://api.example.com/v1"' "$crushrc"
+  ! grep -qF 'proxy.example.com' "$crushrc"
+  provider_reset openai-compat-3p
+  cmp "$crushrc" "$TMP/orig4"
+}
+
+@test "remap rewrites single-quoted, bare and --base-url= template forms" {
+  # SEC-2: the old remap was a sed s/// for exactly `--base-url "https://
+  # ollama.com/v1"`, so any other quoting form kept the third-party key
+  # pointed at ollama.com. The structural rewrite handles all of these.
+  for form in "provider add ollama-cloud --type openai-compat --base-url 'https://proxy.example.com/v1'" \
+              "provider add ollama-cloud --type openai-compat --base-url https://proxy.example.com/v1" \
+              "provider add ollama-cloud --type openai-compat --base-url=https://proxy.example.com/v1"; do
+    printf '%s\n' "$form" > "$crushrc"
+    provider_remap openai-compat-3p "https://api.example.com/v1"
+    grep -qF 'provider add openai-compat-3p' "$crushrc"
+    grep -qF 'https://api.example.com/v1' "$crushrc"
+    ! grep -qF 'proxy.example.com' "$crushrc"
+    [ "$(grep -o -- '--base-url' "$crushrc" | wc -l)" -eq 1 ]
+  done
+}
+
+@test "remap inserts --base-url when the provider line has none, so the key never goes to ollama.com" {
+  printf 'provider add ollama-cloud --type openai-compat --api-key "$OLLAMA_API_KEY"\n' > "$crushrc"
+  provider_remap openai-compat-3p "https://api.example.com/v1"
+  grep -qF 'provider add openai-compat-3p --base-url "https://api.example.com/v1" --type openai-compat' "$crushrc"
+  provider_reset openai-compat-3p
+  # no marker could be recorded (there was no URL); reset restores the
+  # documented default, which is what the line meant before the remap
+  grep -qF 'provider add ollama-cloud --base-url "https://ollama.com/v1" --type openai-compat --api-key "$OLLAMA_API_KEY"' "$crushrc"
+}
+
+@test "remap refuses (nonzero, rc untouched) when the provider line is malformed" {
+  printf 'provider add ollama-cloud --type openai-compat --base-url "https://proxy.example.com/v1\n' > "$crushrc"
+  before="$(cat "$crushrc")"
+  run provider_remap openai-compat-3p "https://api.example.com/v1"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$crushrc")" = "$before" ]
+  [[ "$output" == *"failed verification"* ]]
+}
+
+@test "remap refuses when the rc has no ollama-cloud provider line" {
+  printf 'provider add ollama-local --type ollama --base-url "http://192.0.2.10:11434"\n' > "$crushrc"
+  run provider_remap openai-compat-3p "https://api.example.com/v1"
+  [ "$status" -ne 0 ]
+  grep -qxF 'provider add ollama-local --type ollama --base-url "http://192.0.2.10:11434"' "$crushrc"
+  [[ "$output" == *"no remappable"* ]]
+}
+
+@test "remap ignores a --base-url that appears only in a trailing comment" {
+  printf 'provider add ollama-cloud --type openai-compat --api-key "$OLLAMA_API_KEY"  # was --base-url "https://proxy.example.com/v1"\n' > "$crushrc"
+  provider_remap openai-compat-3p "https://api.example.com/v1"
+  grep -qF 'provider add openai-compat-3p --base-url "https://api.example.com/v1" --type openai-compat' "$crushrc"
+  grep -qF '# was --base-url "https://proxy.example.com/v1"' "$crushrc"
 }
 
 @test "remap records a marker; reset removes it" {

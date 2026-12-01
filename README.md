@@ -69,7 +69,7 @@ Set these in the add-on's **Configuration** tab. Most changes apply when you res
 
 A model id looks like `provider/model`, with letters, digits and `. _ : / @ + -` only.
 
-The picklists name Ollama Cloud models only. A LAN Ollama tag depends on what your server serves, so it is never in them: put it in the matching **Custom** field, for example `ollama-local/qwen3-vl:4b-instruct`. The Custom fields are blank by default, and `local_ollama_url` is blank by default too, so an install with no LAN server has no local models anywhere in the Configuration tab.
+The picklists offer `ollama-cloud/deepseek-v4.1-flash:1017`, `ollama-cloud/deepseek-v4.1-flash`, `ollama-cloud/glm-5.3-flash`, `ollama-cloud/glm-5.3`, `ollama-cloud/kimi-k3` and `ollama-cloud/gemma4:31b`. They name Ollama Cloud models only. A LAN Ollama tag depends on what your server serves, so it is never in them: put it in the matching **Custom** field, for example `ollama-local/qwen3-vl:4b-instruct`. The Custom fields are blank by default, and `local_ollama_url` is blank by default too, so an install with no LAN server has no local models anywhere in the Configuration tab.
 
 The three slots default to `ollama-cloud/deepseek-v4.1-flash:1017`. A one-time migration writes `CRUSH_LARGE_MODEL`, `CRUSH_SMALL_MODEL` and `CRUSH_DEEP_MODEL` into `/config/crushdata/env`, and those values outrank the Configuration tab. Edit or remove those lines to choose another model. A `CRUSH_*` value already present there is not touched.
 
@@ -120,6 +120,8 @@ With `third_party` the add-on renames the provider to `openai-compat-3p`. The de
 
 Custom ids are used as given. They are not registered with prices or token limits. If Crush complains about a missing token limit, add a `model add` line as shown in [Models](#models). A plain `http://` base URL sends your key unencrypted; the log warns about it.
 
+If the add-on cannot rewrite the Ollama line in the Crush config safely (for example, a central config with a malformed `provider add ollama-cloud` line or more than one `--base-url`), it logs an **ERROR**, leaves that file unchanged and does **not** activate your third-party key; the session stays on the Ollama provider. Fix that line (or start from the add-on's own config) and restart.
+
 Your third-party key is not saved to disk by the add-on.
 
 ## Models
@@ -156,7 +158,8 @@ MCP servers give Crush extra tools. Put them all in the `mcp_servers` option as 
 | Command with a token | A command entry with `token` or `token_url`. The token is sent as the first line on the command's input. Use it for a relay such as `socat` to a bridge that wants a token first. |
 
 - A name may use letters, digits, `_` and `-`.
-- If a token URL returns nothing, the server is added without a token and the log says so.
+- If a token URL returns nothing, the server is added without a token and the log says so. Token URLs are fetched at the same time, with 10 seconds for all of them together, not for each one.
+- A command entry runs inside the add-on. `socat`, `bash`, `curl`, `git` and the `ha` command are available; Node.js and npm are **not** installed, so a command that starts with `npx` will not run.
 - An entry with invalid JSON, a bad name, a bad URL or a bad argument is skipped with a warning. The other entries still apply, and the skipped server's existing line in the config is left as it was.
 - A token pasted in `mcp_servers` is visible in the Configuration tab. Prefer `token_url`.
 
@@ -182,7 +185,7 @@ The add-on uses the fetched file only if all of these hold:
 
 If any check fails, the add-on keeps the config it already has (the last good copy) and logs the reason. A hash mismatch is logged with both hashes.
 
-If the file has a line `# config-version: N` and the same folder serves `config.version`, the log says whether you are current or stale.
+If the file has a line `# config-version: N` and the same folder serves `config.version`, the log says whether you are current or stale. That check runs in the background so it never delays the terminal; its line can appear shortly after the start-up banner.
 
 ## Environment variables and the env file
 
@@ -244,7 +247,7 @@ At each start the log prints OK or `DENIED <code>` for the Supervisor and Core c
 
 `/config` inside the add-on is the add-on's own private folder. Home Assistant shows it as `/addon_configs/<id>_charm-crush` in the File editor or Samba add-ons. It is included in HA backups. Other add-ons cannot write to it.
 
-If `/homeassistant/.crushdata/` exists and `/config/crushdata/` does not have those files yet, the add-on copies them over at start and logs `data migrated`. An existing file in `/config/crushdata/` is never overwritten.
+If `/homeassistant/.crushdata/` exists and `/config/crushdata/` does not have those files yet, the add-on copies them over at start and logs `data migrated`. An existing file in `/config/crushdata/` is never overwritten. The check happens once, on the first start: a `/homeassistant/.crushdata/` created later is never imported, because that shared folder is writable by other add-ons.
 
 ## Security notes
 
@@ -282,6 +285,7 @@ The copy helpers load even when `touch_bar` is off. Silent copying needs the pag
 | A model is missing from the picker | Discovery is off or the list is old. | Turn on `crush_discover_models` and restart. For prices or limits, add a `model add` line. |
 | Log says `has lines that were SKIPPED` | The env file has a line the add-on will not read. | Check the name against [the list](#environment-variables-and-the-env-file) and the value rules. |
 | Log says `central config NOT fetched` or `HASH MISMATCH` | `crush_config_url` is `http://`, `crush_config_sha256` is missing, or the file changed. | Fix the option, or update `crush_config_sha256` to the new file's hash. The last good config stays in use. |
+| Log says `could not be remapped safely` | The config's `provider add ollama-cloud` line has no single `--base-url`, or it is malformed. | Fix that line (or use the add-on's own config). The key was not activated. |
 | Log says `auto_update_crush is on but ... missing` | The update needs a version and a hash. | Set `crush_update_version` and `crush_update_sha256`, or turn the update off. |
 | Log says `data migrated` | Files from `/homeassistant/.crushdata/` were copied to `/config/crushdata/`. | Check the new folder, then delete the old one. |
 | Log says `mcp_servers ... skipped` | That entry has a bad name, URL, argument or timeout. | Fix the entry named in the log. |

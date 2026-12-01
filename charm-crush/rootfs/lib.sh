@@ -136,12 +136,21 @@ env_file_clean() {
 # any ?query or #fragment removed (those carry credentials). Log this, never
 # the raw value.
 redact_url() {
-  local u=$1 q="" scheme rest auth
+  local u=$1 q="" scheme rest host path
   case "$u" in *\?*|*\#*) q='?<hidden>' ;; esac
   u=${u%%\?*}; u=${u%%#*}
   scheme=${u%%://*}; rest=${u#*://}
-  auth=${rest%%/*}
-  printf '%s://%s%s%s' "$scheme" "${auth##*@}" "${rest#"$auth"}" "$q"
+  # The userinfo ends at the LAST '@' in the URL, not at the first '/': a
+  # password may itself contain an unencoded '/', and cutting at the first
+  # slash (the old `${rest%%/*}`) printed both the truncated password and the
+  # rest of the userinfo into the boot log. Strip through that '@', then take
+  # the host:port up to the first '/' after it.
+  rest=${rest##*@}
+  case "$rest" in
+    */*) host=${rest%%/*}; path=/${rest#*/} ;;
+    *)   host=$rest; path="" ;;
+  esac
+  printf '%s://%s%s%s' "$scheme" "$host" "$path" "$q"
 }
 
 # curl_guard URL: set the CURL_GUARD array for a fetch of URL. A redirect may
@@ -167,151 +176,200 @@ mcp_arg_fragment() {
 
 # ── CRUSH.md guardrail injection ─────────────────────────────────────────
 # Needs run.sh globals: $CRUSH_MD, $LIMITS_START, $LIMITS_END, $LIMITS_BODY.
+# The marker region is rewritten UNCONDITIONALLY on every start: the previous
+# "skip when both markers exist" rule treated the markers themselves as proof
+# the guardrails were there, so a planted or emptied region (or a file whose
+# block had been gutted) kept an empty/partial block and suppressed the real
+# limits forever - the suppression is the attack, and a rewrite cannot
+# duplicate a region it replaces. User text OUTSIDE the markers is untouched;
+# only the block between them is regenerated.
 inject_limits() {
-  # Only skip when BOTH markers are present. A start marker without the end
-  # one means the block was truncated/escaped after a previous write — re-inject
-  # the full block rather than silently skipping: a planted start marker would
-  # otherwise suppress the guardrails forever (suppression, not duplication,
-  # is the attack; a partial file getting a second start marker is cosmetic).
-  if grep -qF "$LIMITS_START" "$CRUSH_MD" && grep -qF "$LIMITS_END" "$CRUSH_MD"; then
+  local tmp="$CRUSH_MD.tmp.$$"
+  # One awk pass, whole file in memory (this file is a few KB): locate the
+  # first start marker and the next end marker after it and splice the body
+  # in place of that whole range. No complete range (no markers, a lone
+  # marker, or end-before-start) = strip stray marker lines and insert the
+  # block before the first '##' heading, or append it at EOF.
+  # ENVIRON passes the template text verbatim (no sub() replacement escapes:
+  # the body carries & and backslashes). The body itself already includes the
+  # start/end markers, so one copy is always emitted.
+  if ! LIM_START="$LIMITS_START" LIM_END="$LIMITS_END" LIM_BODY="$LIMITS_BODY" \
+       awk '
+    BEGIN {
+      start = ENVIRON["LIM_START"]; end = ENVIRON["LIM_END"]
+      body = ENVIRON["LIM_BODY"]
+      nb = split(body, bl, "\n")
+    }
+    { lines[++n] = $0 }
+    END {
+      s = 0
+      for (i = 1; i <= n; i++) if (index(lines[i], start)) { s = i; break }
+      e = 0
+      if (s) for (i = s; i <= n; i++) if (index(lines[i], end)) { e = i; break }
+      outn = 0
+      if (s && e) {
+        for (i = 1; i < s; i++) out[++outn] = lines[i]
+        for (j = 1; j <= nb; j++) out[++outn] = bl[j]
+        for (i = e + 1; i <= n; i++) out[++outn] = lines[i]
+      } else {
+        m = 0
+        for (i = 1; i <= n; i++) {
+          if (index(lines[i], start) || index(lines[i], end)) continue
+          kept[++m] = lines[i]
+        }
+        h = 0
+        for (i = 1; i <= m; i++) if (kept[i] ~ /^##/) { h = i; break }
+        if (h) {
+          for (i = 1; i < h; i++) out[++outn] = kept[i]
+          for (j = 1; j <= nb; j++) out[++outn] = bl[j]
+          for (i = h; i <= m; i++) out[++outn] = kept[i]
+        } else {
+          for (i = 1; i <= m; i++) out[++outn] = kept[i]
+          out[++outn] = ""
+          for (j = 1; j <= nb; j++) out[++outn] = bl[j]
+        }
+      }
+      for (i = 1; i <= outn; i++) print out[i]
+    }' "$CRUSH_MD" > "$tmp"; then
+    echo "[addon][WARN] could not rewrite the guardrails in $CRUSH_MD - left unchanged" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  # Only touch the file when the rewrite actually changed it (keeps the
+  # mtime stable and the log quiet on an unchanged restart).
+  if cmp -s "$tmp" "$CRUSH_MD"; then
+    rm -f "$tmp"
     return 0
   fi
-  if grep -q '^##' "$CRUSH_MD"; then
-    line=$(grep -n '^##' "$CRUSH_MD" | head -1 | cut -d: -f1)
-    head -n $((line-1)) "$CRUSH_MD" > "$CRUSH_MD.tmp"
-    printf '%s\n' "$LIMITS_BODY" >> "$CRUSH_MD.tmp"
-    tail -n +$line "$CRUSH_MD" >> "$CRUSH_MD.tmp"
-  else
-    { cat "$CRUSH_MD"; printf '\n%s\n' "$LIMITS_BODY"; } > "$CRUSH_MD.tmp"
+  if ! mv -f "$tmp" "$CRUSH_MD" 2>/dev/null; then
+    echo "[addon][WARN] could not replace $CRUSH_MD - original left unchanged" >&2
+    rm -f "$tmp"
+    return 1
   fi
-  mv "$CRUSH_MD.tmp" "$CRUSH_MD"
   echo "[addon] hard-limits guardrails injected into $CRUSH_MD"
 }
 
 # ── crushrc surgery (mcp_remove / mcp_sanitize) ──────────────────────────
-# Both rewrite the file named by the global $crushrc in place.
+# Both are the SAME line rewriter with a different predicate: mcp_remove
+# drops one named entry, mcp_sanitize repairs an rc damaged by an old
+# single-line delete (orphaned continuation flags, editor-wrapped tokens).
+# Keeping one loop is deliberate - the two hand-rolled copies had drifted
+# (CRLF handling, indentation, the newline-less read guard, staging) and each
+# fix had to be made twice. Both rewrite the file named by the global
+# $crushrc in place.
 # tolerate CRLF-persisted rcs when matching.
 CR=$(printf '\r')
-mcp_remove() {
-  # Idempotency guard: drop any existing entry registering MCP server $1 so
-  # option rewrites never stack duplicates on repeated starts. Two traps this
-  # guards against:
-  #  - crushrc entries span MULTIPLE LINES (backslash continuations); deleting
-  #    only the first line orphans the continuations as junk bash and mangles
-  #    parsing ("mcp add: unknown flag network" - the orphaned --args values
-  #    ended up as stray tokens seen at the wrong loop position).
-  #  - sed backrefs: names are plain identifiers, a literal-prefix match is
-  #    enough. The loop feeds whole lines to the final sed in one invocation.
-  _mcp_rm_tmp=/tmp/mcp_remove.$$
-  : > "$_mcp_rm_tmp"
-  # swallow=1 while consuming the matched entry's continuation lines; it
-  # means "the PREVIOUS line was part of the entry", so a line is swallowed
-  # exactly then; the swallow state continues only past lines ending in '\'.
-  _mcp_swallow=0
+_mcp_rewrite() {
+  # $1 = mode: remove | sanitize; $2 = server name (remove only)
+  local mode=$1 name=${2:-}
+  local tmp line trimmed stripped last
+  # swallow = remove-mode continuation state; open/prev_bs = sanitize chain
+  local swallow=0 open=0 prev_bs=0
+  case "$mode" in
+    remove)   tmp=/tmp/mcp_remove.$$ ;;   # names kept: tests assert cleanup
+    sanitize) tmp=/tmp/mcp_sanitize.$$ ;;
+    *) return 2 ;;
+  esac
+  : > "$tmp"
   # the `|| [ -n ... ]` guard: bash read returns nonzero on a final line with
   # no trailing newline and the while body would silently DROP it - a crushrc
   # whose last line is `fi` (the central template ends without \n) would lose
   # it on every pass and leave a dangling `if` ("if' statement must end with
   # fi" at crush config load)
-  while IFS= read -r _mcp_line || [ -n "$_mcp_line" ]; do
-    # tolerate CRLF and trailing whitespace after a continuation backslash
-    _mcp_line="${_mcp_line%$CR}"; _mcp_line="${_mcp_line%%[[:space:]]}"
-    if [ "$_mcp_swallow" = "0" ]; then
-      # match a leading-whitespace-stripped copy: template entries inside an
-      # `if` block are indented, and raw-line [[:space:]] glob arms are
-      # unreliable against them (matching on the raw line either missed the
-      # entry and left a duplicate, or ate the head as an "orphan fragment")
-      _mcp_stripped="${_mcp_line#"${_mcp_line%%[![:space:]]*}"}"
-      case "$_mcp_stripped" in
-        "mcp add $1 "*|"mcp add $1")
-          # first line of the entry: swallow it; continue swallowing while
-          # it ends with backslash (multi-line entry)
-          case "$_mcp_line" in *'\') _mcp_swallow=1 ;; *) _mcp_swallow=0 ;; esac
+  while IFS= read -r line || [ -n "$line" ]; do
+    # tolerate CRLF; detect continuations on a FULLY trimmed copy ("backslash
+    # + trailing spaces" is a continuation - stripping ONE whitespace char
+    # left "\ " in place and orphaned the continuation), but keep the
+    # original trailing whitespace in the lines written back out
+    line="${line%$CR}"
+    trimmed="${line%"${line##*[![:space:]]}"}"
+    # match a leading-whitespace-stripped copy: template entries inside an
+    # `if` block are indented, and raw-line [[:space:]] glob arms are
+    # unreliable against them (matching on the raw line either missed the
+    # entry and left a duplicate, or ate the head as an "orphan fragment")
+    stripped="${line#"${line%%[![:space:]]*}"}"
+    if [ "$mode" = remove ]; then
+      # Drop any existing entry registering MCP server $name so option
+      # rewrites never stack duplicates on repeated starts, including ALL of
+      # its backslash-continuation lines (deleting only the first line
+      # orphaned the continuations as junk bash: "mcp add: unknown flag ...").
+      if [ "$swallow" = 1 ]; then
+        case "$trimmed" in
+          *'\') ;;                 # pure continuation: swallow
+          *) swallow=0 ;;          # entry terminator: swallow, done
+        esac
+        continue
+      fi
+      case "$stripped" in
+        "mcp add $name "*|"mcp add $name")
+          case "$trimmed" in *'\') swallow=1 ;; *) swallow=0 ;; esac
           ;;
-        *) printf '%s\n' "$_mcp_line" >> "$_mcp_rm_tmp" ;;
+        *) printf '%s\n' "$line" >> "$tmp" ;;
       esac
     else
-      case "$_mcp_line" in
-        *'\') : ;;                       # pure continuation: swallow
-        *) _mcp_swallow=0 ;;             # entry terminator: swallow, done
+      # sanitize: repairs an rc whose HEAD line ("mcp add openscad --type
+      # stdio") of a backslash-continued entry is gone, orphaning the
+      # continuation lines (failures like "mcp add: unknown flag network" -
+      # the token got split mid-word). Also repairs editor-wrapped tokens
+      # inside an entry: while an mcp add chain is open, the next line (even
+      # a bare value like "168.1.252:3010") JOINS the previous line seamlessly.
+      case "$stripped" in
+        "mcp add "*)
+          open=1
+          prev_bs=0
+          printf '%s\n' "$line" >> "$tmp"
+          ;;
+        "--args "*|"--command "*|"--timeout "*|\
+"--header "*|"--url "*|"--env "*)
+          # mcp-exclusive flag fragment: kept ONLY while an mcp add chain is
+          # open (normal multi-line entry); with NO open head it is an orphan
+          # from a pre-1.0.14 single-line delete -> drop it
+          if [ "$open" = 1 ]; then
+            printf '%s\n' "$line" >> "$tmp"
+          else
+            echo "[addon][INFO] removed orphaned mcp flag fragment: $line"
+          fi ;;
+        *)
+          if [ "$open" = 1 ] && [ "$prev_bs" = 1 ]; then
+            # continuation line: join onto the previous kept line (the
+            # previous backslash was a seamless wrap - e.g. a token split
+            # mid-word like "TCP:192." / "168.1.252:3010"). Trailing
+            # whitespace AFTER the backslash is stripped too: the detector
+            # above accepts "\ ", so the join must consume the same form or
+            # the joined token keeps a literal backslash and space inside.
+            last=$(tail -1 "$tmp" | sed 's/[[:space:]]*\\[[:space:]]*$//')
+            sed -i '$d' "$tmp"
+            printf '%s%s\n' "$last" "$line" >> "$tmp"
+          else
+            open=0
+            printf '%s\n' "$line" >> "$tmp"
+          fi ;;
+      esac
+      case "$trimmed" in
+        *'\') prev_bs=1 ;;
+        *) prev_bs=0 ;;
       esac
     fi
   done < "$crushrc"
-  cat "$_mcp_rm_tmp" > "$crushrc" 2>/dev/null && rm -f "$_mcp_rm_tmp" || true
+  # Stage the rewrite NEXT TO the target and rename it into place. The old
+  # `cat tmp > "$crushrc"` truncated the live config before the copy, so a
+  # failed write (ENOSPC/EIO/interrupted boot) left it empty or partial and
+  # the error was discarded: the next boot then kept the truncated file.
+  if ! cp "$tmp" "$crushrc.new" 2>/dev/null; then
+    echo "[addon][WARN] could not stage the rewritten crushrc - $crushrc left unchanged" >&2
+    if [ -f "$crushrc.new" ]; then rm -f "$crushrc.new"; fi
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$crushrc.new" "$crushrc" 2>/dev/null; then
+    echo "[addon][WARN] could not replace $crushrc - original left unchanged" >&2
+    rm -f "$crushrc.new" "$tmp"
+    return 1
+  fi
+  rm -f "$tmp"
 }
-
-mcp_sanitize() {
-  # Repairs an rc whose HEAD line ("mcp add openscad --type stdio") of a
-  # backslash-continued entry is gone, orphaning the continuation lines
-  # (failures like "mcp add: unknown flag network" / "unknown flag
-  # 168.1.252:3010" - the token got split mid-word). Also
-  # repairs editor-wrapped tokens inside an entry: while an mcp add chain is
-  # open, the next line (even a bare value like "168.1.252:3010") JOINS the
-  # previous line seamlessly - reproducing the original unbroken token.
-  _mcp_sz_tmp=/tmp/mcp_sanitize.$$
-  : > "$_mcp_sz_tmp"
-  # open=1 while inside an mcp add entry chain; prev_bs=1 when the previous
-  # line ended with a continuation backslash
-  _mcp_sz_open=0
-  _mcp_sz_prev_bs=0
-  # the `|| [ -n ... ]` guard: bash read returns nonzero on a final line with
-  # no trailing newline and the while body would silently DROP it - a crushrc
-  # whose last line is `fi` (the central template ends without \n) would lose
-  # it on every pass and leave a dangling `if` ("if' statement must end with
-  # fi" at crush config load)
-  while IFS= read -r _mcp_line || [ -n "$_mcp_line" ]; do
-    # tolerate '\r' (CRLF-persisted rcs) before matching
-    _mcp_line="${_mcp_line%$CR}"
-    # match a leading-whitespace-stripped copy: indented entries (e.g. a
-    # template entry inside an `if` block) are still mcp add heads, and
-    # raw-line [[:space:]] glob arms are unreliable against them - an
-    # indented `mcp add ollama ... --args ...` head once matched the
-    # fragment arms and was deleted as an "orphan", unregistering the
-    # guarded entry. Original indentation is preserved in the output.
-    _mcp_stripped="${_mcp_line#"${_mcp_line%%[![:space:]]*}"}"
-    case "$_mcp_stripped" in
-      "mcp add "*)
-        _mcp_sz_open=1
-        _mcp_sz_prev_bs=0
-        printf '%s\n' "$_mcp_line" >> "$_mcp_sz_tmp"
-        ;;
-      "--args "*|"--command "*|"--timeout "*|\
-"--header "*|"--url "*|"--env "*)
-        # mcp-exclusive flag fragment: kept ONLY while an mcp add chain is
-        # open (normal multi-line entry); with NO open head it is an orphan
-        # from a pre-1.0.14 single-line delete -> drop it
-        if [ "$_mcp_sz_open" = "1" ]; then
-          printf '%s\n' "$_mcp_line" >> "$_mcp_sz_tmp"
-        else
-          echo "[addon][INFO] removed orphaned mcp flag fragment: $_mcp_line"
-        fi ;;
-      *)
-        if [ "$_mcp_sz_open" = "1" ] && [ "$_mcp_sz_prev_bs" = "1" ]; then
-          # continuation line: join onto the previous kept line (the
-          # previous backslash was a seamless wrap - e.g. a token split
-          # mid-word like "TCP:192." / "168.1.252:3010"). Trailing whitespace
-          # AFTER the backslash is stripped too: the continuation detector
-          # above accepts "\ ", so the join must consume the same form or the
-          # joined token keeps a literal backslash and a space in the middle.
-          _mcp_sz_last=$(tail -1 "$_mcp_sz_tmp" | sed 's/[[:space:]]*\\[[:space:]]*$//')
-          sed -i '$d' "$_mcp_sz_tmp"
-          printf '%s%s\n' "$_mcp_sz_last" "$_mcp_line" >> "$_mcp_sz_tmp"
-        else
-          _mcp_sz_open=0
-          printf '%s\n' "$_mcp_line" >> "$_mcp_sz_tmp"
-        fi ;;
-    esac
-    # pure-bash trailing-whitespace trim: `##*[![:space:]]` leaves exactly the
-    # trailing run, so the %-removal gives what the old per-line sed call did -
-    # without a fork for every line of the rc on every boot.
-    _mcp_trimmed="${_mcp_line%"${_mcp_line##*[![:space:]]}"}"
-    case "$_mcp_trimmed" in
-      *'\') _mcp_sz_prev_bs=1 ;;
-      *) _mcp_sz_prev_bs=0 ;;
-    esac
-  done < "$crushrc"
-  mv "$_mcp_sz_tmp" "$crushrc" 2>/dev/null || true
-}
+mcp_remove() { _mcp_rewrite remove "$1"; }
+mcp_sanitize() { _mcp_rewrite sanitize; }
 
 # ── MCP token env var name ───────────────────────────────────────────────
 # Server names may contain '-' (run.sh accepts [A-Za-z0-9_-]), env var names
@@ -389,47 +447,196 @@ apply_model_slot() {
 # into it (the Ollama key, or the new third-party key): a credential sent to
 # a host the operator no longer configured. provider_reset restores the
 # ollama-cloud line first, so every start remaps from a clean state.
-# provider_remap records the line's ORIGINAL base URL in a marker comment
-# line just above it; provider_reset restores exactly that URL (so a template
-# whose ollama-cloud line carries a non-default URL is not clobbered) and
+# provider_remap records each line's ORIGINAL base URL in a marker comment
+# line just above it; provider_reset restores exactly that URL (per line) and
 # deletes the marker. An rc remapped by an older add-on version has no marker;
 # for those the old assumption applies (the URL was https://ollama.com/v1).
 PROVIDER_URL_MARKER='# charm-crush:base-url-was '
-provider_reset() {
-  grep -qF -- "$1" "$crushrc" 2>/dev/null || return 0
-  _pr_url=$(sed -n "s/^${PROVIDER_URL_MARKER}//p" "$crushrc" | head -n 1)
-  [ -n "$_pr_url" ] || _pr_url="https://ollama.com/v1"
+# Both functions rewrite the ollama-cloud provider line STRUCTURALLY: the
+# base-url token is located by position and its value spliced, so every
+# quoting form a template may use ("...", '...', bare, --base-url=...) is
+# handled. The old remap rewrote only the exact double-quoted default
+# `--base-url "https://ollama.com/v1"`; a template using a different quoting
+# style kept its ollama.com URL, and the third-party key (exported later as
+# $OLLAMA_API_KEY) was then sent to ollama.com - the host the operator had
+# just switched away from. provider_remap now also VERIFIES the rewritten
+# line (exactly one base-url token, value == the configured URL) before the
+# caller may activate the third-party provider; on any doubt the file is left
+# untouched and remap fails.
+#
+# Shared parser (used by both passes): scan_base(S) sets bs (token start),
+# bstart/bend (value bounds), bq (quote char, "" for bare) and bval, and
+# returns 1 when a --base-url token is present. cut_comment(S) drops an
+# unquoted trailing `# comment` so an inert `--base-url` mentioned in a
+# comment is never mistaken for the effective flag.
+# Shared parser used by both passes. scan_base(S) locates the base-url token
+# outside any # comment and sets bstart/bend (value bounds), bq (the quote
+# character, "" for a bare value) and bval; it returns 1 when the token is
+# present. is_provider(S, PREFIX) is the anchored provider-line test
+# ([ \t]* then PREFIX then space/tab/end) written without a regex `$` inside
+# an alternative, which not every awk anchors the same way (busybox's does
+# not). splice_url keeps the original quoting style; a bare value is
+# re-quoted because the URL carries ?&=, which are shell operators unquoted.
+_provider_rewrite() {
+  _pr_mode=$1 _pr_id=$2 _pr_url=${3:-}
+  if [ "$_pr_mode" = reset ] && ! grep -qF -- "$_pr_id" "$crushrc" 2>/dev/null; then
+    return 0
+  fi
   _pr_tmp="$crushrc.tmp.$$"
-  # awk, not sed: the recorded URL is template text (any chars); ENVIRON
-  # passes it without escape processing, and substr() splicing avoids sub()'s
-  # special handling of & and backslash in the replacement
-  PR_ID="$1" PR_URL="$_pr_url" awk '
-    BEGIN { u = ENVIRON["PR_URL"]; id = "provider add " ENVIRON["PR_ID"] }
-    index($0, id) && match($0, /--base-url "[^"]*"/) {
-      $0 = substr($0, 1, RSTART - 1) "--base-url \"" u "\"" substr($0, RSTART + RLENGTH)
+  PR_MODE="$_pr_mode" PR_ID="$_pr_id" PR_URL="$_pr_url" PR_MARK="$PROVIDER_URL_MARKER" awk '
+    function cut_comment(s,   i, n, ch, q) {
+      n = length(s); q = ""
+      for (i = 1; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if (q != "") { if (ch == q) q = "" }
+        else if (ch == "\"" || ch == "\047") q = ch
+        else if (ch == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[[:space:]]/)) return substr(s, 1, i - 1)
+      }
+      return s
     }
-    { print }' "$crushrc" > "$_pr_tmp" && cat "$_pr_tmp" > "$crushrc"
-  rm -f "$_pr_tmp"
-  sed -i -e "\|^${PROVIDER_URL_MARKER}|d" \
-    -e "s#provider add $1#provider add ollama-cloud#" -e "s#$1/#ollama-cloud/#g" "$crushrc"
+    function scan_base(s,   off, i, n, j, k, q) {
+      bs = 0; n = length(s); off = 1
+      while ((i = index(substr(s, off), "--base-url")) > 0) {
+        i = off + i - 1
+        if (i > 1 && substr(s, i - 1, 1) !~ /[[:space:]]/) { off = i + 10; continue }
+        j = i + 10
+        if (substr(s, j, 1) ~ /[[:space:]]/) {
+          while (substr(s, j, 1) ~ /[[:space:]]/) j++
+        } else if (substr(s, j, 1) != "=") { off = i + 10; continue }
+        if (substr(s, j, 1) == "=") { j++; while (substr(s, j, 1) ~ /[[:space:]]/) j++ }
+        q = substr(s, j, 1)
+        if (q == "\"" || q == "\047") {
+          k = j + 1
+          while (k <= n && substr(s, k, 1) != q) k++
+          if (k > n) { off = i + 10; continue }
+          bstart = j + 1; bend = k - 1; bq = q
+        } else {
+          k = j
+          while (k <= n && substr(s, k, 1) !~ /[[:space:]]/) k++
+          bstart = j; bend = k - 1; bq = ""
+        }
+        bs = i; bval = substr(s, bstart, bend - bstart + 1)
+        return 1
+      }
+      return 0
+    }
+    # count_base counts base-url TOKENS outside quotes (an unterminated value
+    # counts too, so a malformed line is never "repaired" into two tokens).
+    function count_base(s,   i, n, ch, q, c, nx) {
+      i = 1; n = length(s); q = ""; c = 0
+      while (i <= n) {
+        ch = substr(s, i, 1)
+        if (q != "") { if (ch == q) q = ""; i++; continue }
+        if (ch == "\"" || ch == "\047") { q = ch; i++; continue }
+        if (substr(s, i, 10) == "--base-url") {
+          nx = substr(s, i + 10, 1)
+          if ((i == 1 || substr(s, i - 1, 1) ~ /[[:space:]]/) && (nx == "" || nx == "=" || nx ~ /[[:space:]]/)) {
+            c++; i += 10; continue
+          }
+        }
+        i++
+      }
+      return c
+    }
+    function is_provider(s, pfx,   t, c) {
+      t = s
+      sub(/^[ \t]+/, "", t)
+      if (substr(t, 1, length(pfx)) != pfx) return 0
+      c = substr(t, length(pfx) + 1, 1)
+      return (c == "" || c == " " || c == "\t")
+    }
+    function pfx_pos(s,   t) {
+      t = s
+      match(t, /^[ \t]*/)
+      return RLENGTH + 1
+    }
+    function splice_url(line, u,   pre, post) {
+      pre = substr(line, 1, bstart - 1); post = substr(line, bend + 1)
+      if (bq == "") return pre "\"" u "\"" post
+      return pre u post
+    }
+    BEGIN {
+      mode = ENVIRON["PR_MODE"]; id = ENVIRON["PR_ID"]
+      url = ENVIRON["PR_URL"]; mark = ENVIRON["PR_MARK"]
+      pcnt = 0; bad = 0; have = 0; def = "https://ollama.com/v1"
+    }
+    {
+      line = $0
+      if (mode == "reset") {
+        # per-line markers: a marker applies only to the provider line right
+        # below it, so two entries remapped from different template URLs each
+        # restore their own value (the old code applied the FIRST marker to
+        # every provider line and then deleted all of them)
+        if (substr(line, 1, length(mark)) == mark) {
+          pending = substr(line, length(mark) + 1); have = 1; next
+        }
+        if (is_provider(line, "provider add " id)) {
+          u = have ? pending : def; have = 0
+          probe = cut_comment(line)
+          if (scan_base(probe)) line = splice_url(line, u)
+          else if (count_base(probe) > 0) bad = 1
+          else {
+            p = pfx_pos(line); plen = length("provider add " id)
+            line = substr(line, 1, p - 1) "provider add " id " --base-url \"" u "\"" substr(line, p + plen)
+          }
+          p = pfx_pos(line); plen = length("provider add " id)
+          line = substr(line, 1, p - 1) "provider add ollama-cloud" substr(line, p + plen)
+        } else {
+          gsub(id "/", "ollama-cloud/", line)
+        }
+        print line
+        next
+      }
+      if (is_provider(cut_comment(line), "provider add ollama-cloud")) {
+        # record the ORIGINAL URL (any quoting form) so reset can restore it
+        if (scan_base(cut_comment(line))) { print mark bval; line = splice_url(line, url) }
+        else {
+          # no base-url token: the provider would fall back to ollama.com -
+          # exactly where the third-party key must not go. Add the token
+          # right after the provider name, never after a trailing comment.
+          p = pfx_pos(line); plen = length("provider add ollama-cloud")
+          line = substr(line, 1, p - 1) "provider add ollama-cloud --base-url \"" url "\"" substr(line, p + plen)
+        }
+        p = pfx_pos(line); plen = length("provider add ollama-cloud")
+        line = substr(line, 1, p - 1) "provider add " id substr(line, p + plen)
+        pcnt++
+        # verify the line as it will be written: exactly one base-url token,
+        # and its value is the configured URL
+        check = cut_comment(line)
+        if (count_base(check) != 1) bad = 1
+        else if (!scan_base(check)) bad = 1
+        else if (bval != url) bad = 1
+      } else {
+        gsub(/ollama-cloud\//, id "/", line)
+      }
+      print line
+    }
+    END {
+      if (bad) exit 4
+      if (mode == "remap" && pcnt == 0) exit 3
+    }' "$crushrc" > "$_pr_tmp"
+  _pr_rc=$?
+  if [ "$_pr_rc" -ne 0 ]; then
+    rm -f "$_pr_tmp"
+    case $_pr_rc in
+      3) echo "[addon][WARN] provider_remap: no remappable \"provider add ollama-cloud\" line in the crushrc - the third-party remap cannot be applied safely" >&2 ;;
+      4) echo "[addon][WARN] provider_remap/provider_reset: the rewritten provider line failed verification (unterminated quote, repeated --base-url, or a URL that is not the configured one) - $crushrc left unchanged" >&2 ;;
+      *) echo "[addon][WARN] could not rewrite $crushrc (awk exit $_pr_rc) - left unchanged" >&2 ;;
+    esac
+    return 1
+  fi
+  if ! mv -f "$_pr_tmp" "$crushrc" 2>/dev/null; then
+    echo "[addon][WARN] could not replace $crushrc - original left unchanged" >&2
+    rm -f "$_pr_tmp"; return 1
+  fi
 }
+provider_reset() { _provider_rewrite reset "$1" ""; }
 # $1 = third-party provider id, $2 = base URL (caller has safe_url-checked
-# it: no # & \ " $ or backtick, so it is inert in the s### replacement and in
-# the double-quoted rc token).
-provider_remap() {
-  # marker first (records the ollama-cloud line's current base URL), then the
-  # rename + replace of the default URL
-  _pr_tmp="$crushrc.tmp.$$"
-  PR_MARK="$PROVIDER_URL_MARKER" awk '
-    /^[[:space:]]*provider add ollama-cloud([[:space:]]|$)/ && match($0, /--base-url "[^"]*"/) {
-      url = substr($0, RSTART + 12, RLENGTH - 13)
-      print ENVIRON["PR_MARK"] url
-    }
-    { print }' "$crushrc" > "$_pr_tmp" && cat "$_pr_tmp" > "$crushrc"
-  rm -f "$_pr_tmp"
-  sed -i "s#provider add ollama-cloud#provider add $1#; s#ollama-cloud/#$1/#g" "$crushrc"
-  sed -i "s#--base-url \"https://ollama.com/v1\"#--base-url \"$2\"#" "$crushrc"
-}
+# it: no # & \ " $ or backtick). Returns non-zero - leaving the crushrc
+# untouched - when the file has no remappable ollama-cloud provider line or
+# the rewritten line fails verification; run.sh then must NOT activate the
+# third-party key.
+provider_remap() { _provider_rewrite remap "$1" "$2"; }
 # Model ids from options/env name the ollama-cloud provider by default; when
 # the third-party remap is active they must follow it, or the slot is set to
 # a provider the rc no longer registers. $1 = model id, $2 = provider id.
@@ -570,12 +777,55 @@ touchbar_offset_clamp() {
 # `model SLOT` line of $crushrc (replacing any earlier value). Only the slot
 # named is touched: run.sh passes `large`, so the cheap helper (`small`) keeps
 # its own effort.
+# The old implementation built a sed s#^LINE$#...# program with the whole rc
+# line interpolated: a line carrying '#' ended the s### expression (sed error,
+# silently swallowed by `|| true`, so the effort was never applied) and a line
+# carrying '&' had it expanded to the whole match. It also always moved the
+# flag to the end of the line, i.e. behind any trailing comment. The line is
+# now addressed by NUMBER and rewritten by awk, so no part of the rc is ever
+# parsed as sed syntax; the flag stays before a trailing comment.
 apply_reasoning_effort() {
-  local slot=$1 effort=$2 line clean
-  line=$(grep -E "^model ${slot} " "$crushrc" | head -1 || true)
-  [ -n "$line" ] || return 0
-  clean=$(printf '%s\n' "$line" | sed "s/[[:space:]]*--reasoning-effort [a-z]*//")
-  sed -i "s#^${line}\$#${clean} --reasoning-effort ${effort}#" "$crushrc" 2>/dev/null || true
+  local slot=$1 effort=$2 lineno
+  case $effort in
+    low|high|max) ;;
+    *) echo "[addon][WARN] apply_reasoning_effort: unsupported effort '$effort' - slot $slot left unchanged" >&2; return 1 ;;
+  esac
+  lineno=$(grep -nE "^model ${slot} " "$crushrc" | head -1 | cut -d: -f1)
+  [ -n "$lineno" ] || return 0
+  APPLY_LINE="$lineno" APPLY_EFFORT="$effort" awk '
+    # index of an unquoted # comment (at line start or after whitespace), 0 if none
+    function comment_at(s,   i, n, ch, q) {
+      n = length(s); q = ""
+      for (i = 1; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if (q != "") { if (ch == q) q = "" }
+        else if (ch == "\"" || ch == "\047") q = ch
+        else if (ch == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[[:space:]]/)) return i
+      }
+      return 0
+    }
+    NR == ENVIRON["APPLY_LINE"] {
+      eff = ENVIRON["APPLY_EFFORT"]
+      cp = comment_at($0)
+      body = cp ? substr($0, 1, cp - 1) : $0
+      tail = cp ? substr($0, cp) : ""
+      if (match(body, /--reasoning-effort[ \t]+[^ \t]+/)) {
+        body = substr(body, 1, RSTART - 1) "--reasoning-effort " eff substr(body, RSTART + RLENGTH)
+      } else if (match(body, /--reasoning-effort[ \t]*$/)) {
+        body = substr(body, 1, RSTART - 1) "--reasoning-effort " eff
+      } else {
+        sub(/[ \t]+$/, "", body)
+        body = body " --reasoning-effort " eff
+        if (tail != "") body = body " "
+      }
+      print body tail
+      next
+    }
+    { print }' "$crushrc" > "$crushrc.tmp.$$" || {
+    echo "[addon][WARN] apply_reasoning_effort: could not rewrite $crushrc - left unchanged" >&2
+    rm -f "$crushrc.tmp.$$"; return 1
+  }
+  mv -f "$crushrc.tmp.$$" "$crushrc" || { rm -f "$crushrc.tmp.$$"; return 1; }
 }
 
 # discover_models_apply true|false: flip every `--discover-models` flag in the
@@ -590,6 +840,27 @@ discover_models_apply() {
       sed -i 's#--api-key "\$OLLAMA_API_KEY"$#& --discover-models true#' "$crushrc"
       sed -i 's#--type ollama --base-url "\$LOCAL_OLLAMA_URL"$#& --discover-models true#' "$crushrc"
     fi
+  fi
+}
+
+# config_version_verdict CONFIG_FETCH CRUSHRC_FETCHED INSTALLED CENTRAL: print
+# the config-version verdict line for the add-on log. run.sh calls this from a
+# BACKGROUND subshell (EFF-3), so the strings live here where they can be
+# unit-tested without a five-second fetch. INSTALLED is the template's own
+# `# config-version:` stamp (may be empty), CENTRAL the published
+# /config.version (empty when the fetch did not run or failed).
+config_version_verdict() {
+  local fetch="$1" fetched="$2" installed="$3" central="$4"
+  if [ "$fetch" != 1 ]; then
+    echo "[addon] central config not in use - no config-version to check"
+  elif [ -n "$central" ] && [ "$central" = "$installed" ]; then
+    echo "[addon] crush config-version ${central} - current"
+  elif [ -n "$central" ] && [ "$fetched" = 1 ]; then
+    echo "[addon][WARN] config-version mismatch: central=${central} template=${installed:-none} - /config.version and the crushrc template are OUT OF SYNC (bump both together)"
+  elif [ -n "$central" ]; then
+    echo "[addon][WARN] crushrc kept from a previous start (fetch failed) and it is STALE: central config-version=${central}, installed=${installed:-none} - will retry next start"
+  else
+    echo "[addon][WARN] central config-version unreachable - installed stamp: ${installed:-none}"
   fi
 }
 
@@ -626,10 +897,22 @@ version_gt() {
 # persist_migrate OLD NEW MARKER: copies OLD into NEW without overwriting
 # anything already in NEW, leaves OLD in place, and writes MARKER so it never
 # runs twice. Prints what it did (one line per step) for the add-on log.
+# MARKER is written on the FIRST start even when OLD does not exist yet:
+# OLD lives under the shared /homeassistant mount, which any add-on with
+# homeassistant_config:rw can write. Without a marker, a directory planted
+# AFTER first boot would be imported into the private, root-only config on a
+# later start (its `env` is sourced and its `crushrc` executed as root).
 persist_migrate() {
   local old=$1 new=$2 marker=$3
   [ -e "$marker" ] && return 0
-  if [ ! -d "$old" ]; then return 0; fi
+  if [ ! -d "$old" ]; then
+    mkdir -p "$new" || { echo "[addon][ERROR] cannot create $new - the legacy import cannot be disabled"; return 1; }
+    if ! date -u +%Y-%m-%dT%H:%M:%SZ > "$marker"; then
+      echo "[addon][ERROR] cannot write $marker - a later-created $old could still be imported"
+      return 1
+    fi
+    return 0
+  fi
   mkdir -p "$new" || { echo "[addon][ERROR] cannot create $new - old data in $old not migrated"; return 1; }
   if cp -a -n "$old"/. "$new"/ 2>/dev/null; then
     date -u +%Y-%m-%dT%H:%M:%SZ > "$marker"

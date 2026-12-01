@@ -41,3 +41,9 @@ count() { grep -c '^model add' "$crushrc" || true; }
   register_deep_model ollama-cloud/glm-5.3
   grep -qxF 'model add ollama-cloud/glm-5.3 --can-reason true --reasoning-effort max' "$crushrc"
 }
+
+@test "run.sh's third-party slot warning covers all three slots and names all three custom fields" {
+  RUN="$(cd "$BATS_TEST_DIRNAME/.." && pwd)/charm-crush/rootfs/run.sh"
+  grep -qF 'for _s in "$LARGE_MODEL" "$SMALL_MODEL" "$DEEP_MODEL"; do' "$RUN"
+  grep -qF 'crush_large_model_custom / crush_small_model_custom / crush_deep_model_custom' "$RUN"
+}

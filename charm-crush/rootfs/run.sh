@@ -152,11 +152,48 @@ if [ -r "$ENV_FILE" ]; then
   rm -f "$ENV_CLEAN"
 fi
 
+# ── Scalar options: one jq spawn for all of them ────────────────────────
+# Each option used to be its own `jq -r` (about 20 process spawns on every
+# boot, all in this pre-exec path). Read them once into a NUL-delimited array
+# (values may hold spaces/newlines; a NUL can never appear in JSON output so
+# nothing can shift into the next slot). `_oopts` slots:
+#   0 local_ollama_url         8 ollama_api_key
+#   1 crush_config_url         9 ollama_key_url
+#   2 crush_config_sha256     10 disti_token
+#   3 crush_config_allow_http 11 mcp_servers
+#   4 provider                12 mem0_mcp_url
+#   5 third_party_base_url    13 auto_update_crush
+#   6 third_party_api_key     14 crush_update_version
+#   7 crush_discover_models   15 crush_update_sha256
+# The `${VAR:-${_oopts[n]:-default}}` wrappers at each use keep the
+# precedence (real environment / env file > Options tab). If options.json is
+# missing or unreadable the array is empty and every use falls back to its
+# default, exactly as the per-field reads did. The model and terminal option
+# blocks already read their fields in one batch each (_mopts / _topts).
+mapfile -d '' -t -- _oopts < <(jq -rj '[
+  (.local_ollama_url // ""),
+  (.crush_config_url // ""),
+  (.crush_config_sha256 // ""),
+  (.crush_config_allow_http // false),
+  (.provider // "ollama"),
+  (.third_party_base_url // ""),
+  (.third_party_api_key // ""),
+  (if .crush_discover_models == null then true else .crush_discover_models end),
+  (.ollama_api_key // ""),
+  (.ollama_key_url // ""),
+  (.disti_token // ""),
+  (.mcp_servers // "[]"),
+  (.mem0_mcp_url // ""),
+  (.auto_update_crush // false),
+  (.crush_update_version // ""),
+  (.crush_update_sha256 // "")
+] | .[] | (tostring + "\u0000")' /data/options.json 2>/dev/null)
+
 # ── LAN Ollama URL (local_ollama_url option / LOCAL_OLLAMA_URL env) ───────
 # The crushrc is bash run by crush and reads $LOCAL_OLLAMA_URL from the
 # environment, so resolve it here (env > env file > option), validate it, and
 # export it. Invalid = ignored (no ollama-local provider is added).
-LOCAL_OLLAMA_URL="${LOCAL_OLLAMA_URL:-$(jq -r '.local_ollama_url // ""' /data/options.json)}"
+LOCAL_OLLAMA_URL="${LOCAL_OLLAMA_URL:-${_oopts[0]:-}}"
 val_check "$LOCAL_OLLAMA_URL" safe_url "local_ollama_url failed charset validation (must be http/https + URL-safe chars) - ignored" || LOCAL_OLLAMA_URL=""
 export LOCAL_OLLAMA_URL
 
@@ -247,7 +284,7 @@ warn_plain_http() { case "$2" in http://*) echo "[addon][WARN] $1; prefer https"
 
 # ── crushrc: central template, or a self-contained fallback ────────────
 crushrc="$PERSIST_DIR/config/crush/crushrc"
-CONFIG_URL="${CRUSH_CONFIG_URL:-$(jq -r '.crush_config_url // ""' /data/options.json)}"
+CONFIG_URL="${CRUSH_CONFIG_URL:-${_oopts[1]:-}}"
 val_check "$CONFIG_URL" safe_url "crush_config_url failed charset validation (must be http/https + URL-safe chars) - ignored" || CONFIG_URL=""
 # Plain-HTTP caveat (user decision: http stays allowed): the fetched template
 # is a BASH script crush later executes, so tampered-in-transit content runs
@@ -256,8 +293,8 @@ val_check "$CONFIG_URL" safe_url "crush_config_url failed charset validation (mu
 # only used when (1) crush_config_sha256 pins its exact content, and (2) the
 # URL is https:// unless crush_config_allow_http is on. Anything else keeps the
 # config already on disk (the last good copy) and logs why.
-CONFIG_SHA=$(printf '%s' "${CRUSH_CONFIG_SHA256:-$(jq -r '.crush_config_sha256 // ""' /data/options.json)}" | tr -d '[:space:]')
-CONFIG_ALLOW_HTTP="${CRUSH_CONFIG_ALLOW_HTTP:-$(jq -r '.crush_config_allow_http // false' /data/options.json)}"
+CONFIG_SHA=$(printf '%s' "${CRUSH_CONFIG_SHA256:-${_oopts[2]:-}}" | tr -d '[:space:]')
+CONFIG_ALLOW_HTTP="${CRUSH_CONFIG_ALLOW_HTTP:-${_oopts[3]:-false}}"
 case "$CONFIG_ALLOW_HTTP" in true|1|yes) CONFIG_ALLOW_HTTP=true ;; *) CONFIG_ALLOW_HTTP=false ;; esac
 curl_guard "$CONFIG_URL"
 # Sanity-check the FULL download, not just the first 2 KB: every line is
@@ -281,7 +318,7 @@ if [ "$CONFIG_FETCH" = 1 ]; then
      && [ "$(wc -c < /tmp/crushrc.new)" -le 1048576 ]; then
     if ! sha256_matches /tmp/crushrc.new "$CONFIG_SHA"; then
       echo "[addon][WARN] central crushrc HASH MISMATCH: pinned ${CONFIG_SHA,,}, downloaded $(file_sha256 /tmp/crushrc.new) - fetched file REFUSED, keeping the last good config" >&2
-    elif grep -qE '(provider|model) (add|large|small)|crushrc' /tmp/crushrc.new \
+    elif grep -qE '^[[:space:]]*(provider|model) (add|large|small)' /tmp/crushrc.new \
          && bash -n /tmp/crushrc.new 2>/dev/null \
          && cp /tmp/crushrc.new "$crushrc.new"; then
       # /tmp -> persist dir is a cross-filesystem move (copy + unlink, NOT
@@ -332,6 +369,10 @@ model small ollama-cloud/deepseek-v4.1-flash:1017 --reasoning-effort high
 model add ollama-cloud/deepseek-v4.1-flash --name "DeepSeek V4.1 Flash (untagged)" --context-window 1048576 --default-max-tokens 131072 --can-reason true --supports-images true --reasoning-effort high --price-input 0.3 --price-output 1.2
 model add ollama-cloud/glm-5.3-flash --name "GLM 5.3 Flash" --context-window 1048576 --default-max-tokens 131072 --can-reason true --reasoning-effort high --price-input 0.15 --price-output 0.5
 model add ollama-cloud/glm-5.3 --name "GLM 5.3" --context-window 1000000 --default-max-tokens 128000 --can-reason true --reasoning-effort max --price-input 1.4 --price-output 4.4
+# picklist entry (see .github/model-picklist.txt): registered so an options
+# selection resolves even with discovery off; catalog metadata comes from
+# --discover-models when enabled.
+model add ollama-cloud/kimi-k3 --name "Kimi K3"
 
 # Local vision (LAN Ollama) + cloud vision fallback
 if [ -n "$LOCAL_OLLAMA_URL" ]; then
@@ -365,26 +406,22 @@ chmod 600 "$crushrc" 2>/dev/null || true
 # visible in the add-on log instead of silently grinding on a stale config.
 # config.version is a public bare integer (no token); the template URL
 # doubles as the base for it (strip the file component).
+# EFF-3: the fetch used to run synchronously and could hold startup for up
+# to 5 s just to print this one line, so it now runs in a BACKGROUND subshell;
+# the verdict (lib.sh config_version_verdict, unit-tested) appears in the log
+# whenever the fetch returns. Nothing after this point depends on it.
 CV_INSTALLED=$(sed -n 's/^# config-version:[[:space:]]*\([0-9]*\).*/\1/p' "$crushrc" 2>/dev/null | head -n 1 || true)
-CV_CENTRAL=""
-if [ "$CONFIG_FETCH" = 1 ]; then
-  CV_CENTRAL=$(curl -fsSL "${CURL_GUARD[@]}" --max-time 5 "${CONFIG_URL%/*}/config.version" 2>/dev/null | tr -d '[:space:]' | head -c 16 || true)
-  case "$CV_CENTRAL" in *[!0-9]*) CV_CENTRAL="" ;; esac
-fi
-if [ "$CONFIG_FETCH" != 1 ]; then
-  echo "[addon] central config not in use - no config-version to check"
-elif [ -n "$CV_CENTRAL" ] && [ "$CV_CENTRAL" = "$CV_INSTALLED" ]; then
-  echo "[addon] crush config-version ${CV_CENTRAL} - current"
-elif [ -n "$CV_CENTRAL" ] && [ "$CRUSHRC_FETCHED" = "1" ]; then
-  echo "[addon][WARN] config-version mismatch: central=${CV_CENTRAL} template=${CV_INSTALLED:-none} - /config.version and the crushrc template are OUT OF SYNC (bump both together)"
-elif [ -n "$CV_CENTRAL" ]; then
-  echo "[addon][WARN] crushrc kept from a previous start (fetch failed) and it is STALE: central config-version=${CV_CENTRAL}, installed=${CV_INSTALLED:-none} - will retry next start"
-else
-  echo "[addon][WARN] central config-version unreachable - installed stamp: ${CV_INSTALLED:-none}"
-fi
+(
+  _cv_central=""
+  if [ "$CONFIG_FETCH" = 1 ]; then
+    _cv_central=$(curl -fsSL "${CURL_GUARD[@]}" --max-time 5 "${CONFIG_URL%/*}/config.version" 2>/dev/null | tr -d '[:space:]' | head -c 16 || true)
+    case "$_cv_central" in *[!0-9]*) _cv_central="" ;; esac
+  fi
+  config_version_verdict "$CONFIG_FETCH" "$CRUSHRC_FETCHED" "$CV_INSTALLED" "$_cv_central"
+) &
 
 # ── LLM provider: ollama (default) or a 3rd-party OpenAI-compatible API ─
-PROVIDER=$(jq -r '.provider // "ollama"' /data/options.json)
+PROVIDER="${_oopts[4]:-ollama}"
 TPID=openai-compat-3p
 TP_ACTIVE=0
 # undo a previous start's remap first (provider_reset in rootfs/lib.sh): the
@@ -392,23 +429,31 @@ TP_ACTIVE=0
 # not configure
 provider_reset "$TPID"
 if [ "$PROVIDER" = "third_party" ]; then
-  TP_URL="${THIRD_PARTY_BASE_URL:-$(jq -r '.third_party_base_url // ""' /data/options.json)}"
-  TP_KEY="${THIRD_PARTY_API_KEY:-$(jq -r '.third_party_api_key // ""' /data/options.json)}"
+  TP_URL="${THIRD_PARTY_BASE_URL:-${_oopts[5]:-}}"
+  TP_KEY="${THIRD_PARTY_API_KEY:-${_oopts[6]:-}}"
   if [ -z "$TP_URL" ] || [ -z "$TP_KEY" ]; then
     echo "[addon][ERROR] provider=third_party but third_party_base_url / third_party_api_key are missing - falling back to ollama"
   elif ! safe_url "$TP_URL"; then
     echo "[addon][WARN] third_party_base_url failed charset validation (http/https + URL-safe chars only) - falling back to ollama" >&2
   else
-    provider_remap "$TPID" "$TP_URL"
-    TP_ACTIVE=1
-    warn_plain_http "third_party_base_url uses plain http - the API key travels unencrypted" "$TP_URL"
-    # `sed -iE` is -i with backup SUFFIX "E"; drop the stray rc copy.
-    rm -f "${crushrc}E"
-    # the key stays as --api-key "$OLLAMA_API_KEY" in the rc; the third-party
-    # key is exported as OLLAMA_API_KEY AFTER the Ollama key block below (no
-    # sed on key values: they can contain any character). Exporting it here
-    # would make that block persist the third-party key as the Ollama key.
-    echo "[addon] provider=third_party: models remapped to $TPID ($(redact_url "$TP_URL"))"
+    # SEC-2: success is REQUIRED before the third-party key is exported. The
+    # remap verifies the rewritten line (base-url present exactly once, value
+    # == TP_URL) and fails - leaving the rc untouched - on a malformed or
+    # untemplated provider line; activating anyway would send the key to
+    # whatever host the rc still names.
+    if provider_remap "$TPID" "$TP_URL"; then
+      TP_ACTIVE=1
+      warn_plain_http "third_party_base_url uses plain http - the API key travels unencrypted" "$TP_URL"
+      # `sed -iE` is -i with backup SUFFIX "E"; drop the stray rc copy.
+      rm -f "${crushrc}E"
+      # the key stays as --api-key "$OLLAMA_API_KEY" in the rc; the third-party
+      # key is exported as OLLAMA_API_KEY AFTER the Ollama key block below (no
+      # sed on key values: they can contain any character). Exporting it here
+      # would make that block persist the third-party key as the Ollama key.
+      echo "[addon] provider=third_party: models remapped to $TPID ($(redact_url "$TP_URL"))"
+    else
+      echo "[addon][ERROR] provider=third_party but the crushrc could not be remapped safely - the crushrc was left unchanged and the third-party key will NOT be activated; the session stays on the Ollama key/provider" >&2
+    fi
   fi
 fi
 
@@ -418,7 +463,7 @@ fi
 # `model add` entries win on conflicts. false disables it everywhere (fetched
 # templates included); true only ever touches the add-on's own fallback rc -
 # a fetched template stays exactly what its author served.
-DISCOVER_MODELS="${CRUSH_DISCOVER_MODELS:-$(jq -r 'if .crush_discover_models == null then true else .crush_discover_models end' /data/options.json)}"
+DISCOVER_MODELS="${CRUSH_DISCOVER_MODELS:-${_oopts[7]:-true}}"
 case "$DISCOVER_MODELS" in false|0|no) DISCOVER_MODELS=false ;; *) DISCOVER_MODELS=true ;; esac
 if [ "$DISCOVER_MODELS" = false ]; then
   discover_models_apply false
@@ -439,8 +484,8 @@ fi
 
 # ── Ollama API key: option -> central key URL -> existing file ─────────
 keyfile="$PERSIST_DIR/config/crush/ollama.env"
-OPT_KEY="${OLLAMA_API_KEY:-$(jq -r '.ollama_api_key // ""' /data/options.json)}"
-KEY_URL="${OLLAMA_KEY_URL:-$(jq -r '.ollama_key_url // ""' /data/options.json)}"
+OPT_KEY="${OLLAMA_API_KEY:-${_oopts[8]:-}}"
+KEY_URL="${OLLAMA_KEY_URL:-${_oopts[9]:-}}"
 val_check "$KEY_URL" safe_url "ollama_key_url failed charset validation (http/https + URL-safe chars only) - ignored" || KEY_URL=""
 # plain http ships the API key unencrypted on the wire; allowed (user
 # decision, LAN installer convention) but always logged
@@ -451,7 +496,7 @@ warn_plain_http "ollama_key_url uses plain http - the API key travels unencrypte
 # serves its token/key files behind that header check. It is a DOWNLOAD
 # credential only: never an MCP bearer token, never written to any stored
 # file. Header, not a ?token= query: request lines get logged, headers don't.
-DISTI_TOKEN="${DISTI_TOKEN:-$(jq -r '.disti_token // ""' /data/options.json)}"  # env wins via ${VAR:-}
+DISTI_TOKEN="${DISTI_TOKEN:-${_oopts[10]:-}}"  # env wins via ${VAR:-}
 case "$DISTI_TOKEN" in
   "") ;;
   *[!A-Za-z0-9._~-]*) echo "[addon][WARN] disti_token failed charset validation (URL-safe chars only) - gated fetches run without it" >&2; DISTI_TOKEN="" ;;
@@ -505,20 +550,32 @@ fi
 # "token_url":); resolved values are exported as MCP_TOKEN_<name> env vars
 # and the crushrc references them, so secrets never land in stored files.
 
+# Fetch one token_url to stdout, size-capped (--max-filesize plus the head -c
+# trim: a token is tens of bytes; this bounds both the download and what
+# reaches the env/export). DISTI_LOC/DISTI_CURL come from the key block above;
+# with a disti credential set, redirects are not followed here.
+mcp_token_download() {
+  curl -fsS "${DISTI_LOC[@]}" "${CURL_GUARD[@]}" --max-time 10 --max-filesize 65536 "${DISTI_CURL[@]}" "$1" 2>/dev/null | tr -d '[:space:]' | head -c 4096
+}
 # Resolve one mcp_servers entry's token: $1 = server name, $2 = inline "token"
-# value, $3 = "token_url" to fetch. Result in MCP_TOK ("" = none resolved).
-# The fetch is size-capped (--max-filesize plus a head -c trim on the value:
-# a token is tens of bytes; this bounds both the download and what reaches
-# the env/export). plain http carries the bearer in the clear AND the disti
-# serves these files behind an X-Disti-Token header check; allowed (LAN
+# value, $3 = "token_url" to fetch, $4 = optional prefetched value file
+# (EFF-4: token_url fetches run in parallel up front; an EXISTING file is the
+# authoritative result - even an empty one, meaning "fetch yielded nothing" -
+# so a slow/failed prefetch is never retried serially). Result in MCP_TOK
+# ("" = none resolved). plain http carries the bearer in the clear AND the
+# disti serves these files behind an X-Disti-Token header check; allowed (LAN
 # convention) but always logged. Same for http and stdio entries.
 mcp_token_fetch() {
   MCP_TOK="$2"
   if [ -z "$MCP_TOK" ] && [ -n "$3" ]; then
     if safe_url "$3"; then
-      curl_guard "$3"
-      MCP_TOK=$(curl -fsS "${DISTI_LOC[@]}" "${CURL_GUARD[@]}" --max-time 10 --max-filesize 65536 "${DISTI_CURL[@]}" "$3" 2>/dev/null | tr -d '[:space:]' | head -c 4096)
       warn_plain_http "mcp_servers '$1': token_url uses plain http - the token travels unencrypted" "$3"
+      if [ -n "${4:-}" ] && [ -e "$4" ]; then
+        MCP_TOK=$(head -c 4096 "$4" 2>/dev/null | tr -d '[:space:]')
+      else
+        curl_guard "$3"
+        MCP_TOK=$(mcp_token_download "$3")
+      fi
     else
       echo "[addon][WARN] mcp_servers '$1': token_url failed charset validation - not fetched" >&2
       MCP_TOK=""
@@ -546,7 +603,7 @@ mcp_token_fetch() {
 # (mcp_remove, in lib.sh), never other servers a central template registers.
 # Empty/unset or INVALID JSON = no changes; template lines stay authoritative
 # - including a template's mem0 line for crush_config_url users.
-MCP_JSON="${MCP_SERVERS:-$(jq -r '.mcp_servers // "[]"' /data/options.json 2>/dev/null)}"
+MCP_JSON="${MCP_SERVERS:-${_oopts[11]:-}}"
 MCP_JSON="${MCP_JSON:-[]}"   # the add-on's default mcp_servers option is "", not a JSON array
 mcp_sanitize
 # one validity check shared by the three uses below (loop, invalid-JSON warn,
@@ -554,6 +611,36 @@ mcp_sanitize
 MCP_JSON_VALID=0
 if echo "$MCP_JSON" | jq -e 'type == "array"' >/dev/null 2>&1; then
   MCP_JSON_VALID=1
+fi
+# ── EFF-4: resolve token_url values in PARALLEL ───────────────────────────
+# Each fetch used to run serially inside the entry loop (up to 10 s each), so
+# N token-bearing MCP servers could add N x 10 s to every start. One jq pass
+# lists the distinct token_urls and their fetches run concurrently (10 s
+# total, not per URL) into 0600 files under a 0700 mktemp dir. mcp_token_fetch
+# reads the file for its URL when one exists - an EMPTY file is the fetch's
+# result ("yielded nothing"), never a reason to retry serially - and falls
+# back to an inline fetch only if the prefetch could not run at all.
+MCP_PREFETCH_DIR=""
+declare -A MCP_PREFETCH_FILE=()
+if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
+  MCP_PREFETCH_DIR=$(mktemp -d /tmp/mcp-tok.XXXXXX 2>/dev/null) || MCP_PREFETCH_DIR=""
+  if [ -n "$MCP_PREFETCH_DIR" ]; then
+    _pf_pids=()
+    _pf_n=0
+    while IFS= read -r _pf_url; do
+      [ -n "$_pf_url" ] || continue
+      safe_url "$_pf_url" || continue
+      [ -z "${MCP_PREFETCH_FILE[$_pf_url]+x}" ] || continue
+      _pf_n=$((_pf_n + 1))
+      MCP_PREFETCH_FILE["$_pf_url"]="$MCP_PREFETCH_DIR/$_pf_n"
+      curl_guard "$_pf_url"
+      ( mcp_token_download "$_pf_url" > "${MCP_PREFETCH_FILE[$_pf_url]}" ) &
+      _pf_pids+=($!)
+    done < <(printf '%s\n' "$MCP_JSON" | jq -r '.[] | select(type == "object") | .token_url // empty' 2>/dev/null || true)
+    if [ "${#_pf_pids[@]}" -gt 0 ]; then
+      wait "${_pf_pids[@]}" 2>/dev/null || true
+    fi
+  fi
 fi
 if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
   MCP_COUNT=0
@@ -592,13 +679,18 @@ if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
     # token/token_url resolve once here, identically for http and stdio
     MCP_TOK=${_mf[3]//[[:space:]]/}
     MCP_TOK_URL=${_mf[4]//[$'\r\n']/}
-    mcp_token_fetch "$MCP_NAME" "$MCP_TOK" "$MCP_TOK_URL"
+    _mcp_pf=""
+    [ -n "$MCP_TOK_URL" ] && _mcp_pf=${MCP_PREFETCH_FILE[$MCP_TOK_URL]:-}
+    mcp_token_fetch "$MCP_NAME" "$MCP_TOK" "$MCP_TOK_URL" "$_mcp_pf"
     MCP_TOKVAR=$(mcp_token_var "$MCP_NAME")   # '-' is legal in names, not in env vars (lib.sh)
-    # a-b and a_b map to the same variable: skip the later token-bearing entry
-    # rather than let its export overwrite the first server's token
-    if [ -n "$MCP_TOK" ]; then mcp_token_claim "$MCP_NAME" || continue; fi
     if [ -n "$MCP_URL" ]; then
       if [ -n "$MCP_TOK" ]; then
+        # BUG-3: claim the variable only now, after this entry has passed its
+        # http validation, and immediately before the export that needs it.
+        # The claim used to be taken before the stdio args/timeout checks and
+        # never released, so an invalid earlier entry permanently owned a-b's
+        # variable and a later VALID a_b entry was skipped.
+        mcp_token_claim "$MCP_NAME" || continue
         export "${MCP_TOKVAR}=${MCP_TOK}"
         mcp_remove "$MCP_NAME"
         printf 'mcp add %s --type http --url "%s" --header Authorization "Bearer $%s"\n' "$MCP_NAME" "$MCP_URL" "$MCP_TOKVAR" >> "$crushrc"
@@ -664,6 +756,9 @@ if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
         *[!0-9]*) echo "[addon][WARN] mcp_servers '$MCP_NAME': timeout must be numeric - entry skipped" >&2; continue ;;
       esac
       if [ -n "$MCP_TOK" ]; then
+        # BUG-3: claimed only after the args/timeout validation above passed,
+        # immediately before the export that consumes it (see the http branch).
+        mcp_token_claim "$MCP_NAME" || continue
         export "${MCP_TOKVAR}=${MCP_TOK}"
         # single-quoted rc token around the sh -c body keeps the variable
         # UNEXPANDED in the stored rc (resolved when crush launches the
@@ -691,13 +786,22 @@ if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
 elif [ "$MCP_JSON_VALID" != 1 ]; then
   echo "[addon][WARN] mcp_servers is not a valid JSON array - ignored (template mcp lines unchanged)"
 fi
+# EFF-4: drop the prefetched token files (0700 dir, 0600 files) as soon as
+# every entry has been merged; their values now live only in the exported
+# MCP_TOKEN_* env vars.
+[ -n "$MCP_PREFETCH_DIR" ] && rm -rf "$MCP_PREFETCH_DIR"
+# SEC-4: the disti download credential is only for fetches in this script.
+# Leaving DISTI_TOKEN/DISTI_CURL in the environment handed it to every child
+# of the ttyd session (crush, MCP servers, shells); nothing below fetches, so
+# drop both now. DISTI_LOC is harmless but goes with them.
+unset -v DISTI_TOKEN DISTI_CURL DISTI_LOC
 # mem0_mcp_url (pre-1.0.15 way to point at the memory MCP) no longer wires
 # anything: an operator who had ONLY mem0_url set and empty mcp_servers must
 # move to a mem0 entry in mcp_servers; clear any stale line so an old
 # install can't keep a half-configured memory MCP - but only when the
 # mcp_servers JSON did NOT just wire a fresh mem0 entry (that entry wins;
 # scrubbing here would delete the new line, see 1.0.15 sim test).
-LEGACY_MEM0_URL=$(jq -r '.mem0_mcp_url // ""' /data/options.json)
+LEGACY_MEM0_URL="${_oopts[12]:-}"
 # The option is gone from config.yaml, so this is "" for every current install
 # and the scan below is only worth a jq spawn when a legacy value survived in
 # the Supervisor's saved options (an upgrade from pre-1.0.15).
@@ -736,10 +840,10 @@ if [ "$TP_ACTIVE" = 1 ]; then
   DEEP_MODEL=$(tp_model_id "$DEEP_MODEL" "$TPID")
   # the picklist defaults name models that exist on Ollama Cloud, not on the
   # third-party service
-  for _s in "$LARGE_MODEL" "$SMALL_MODEL"; do
+  for _s in "$LARGE_MODEL" "$SMALL_MODEL" "$DEEP_MODEL"; do
     case "$_s" in
       "$TPID"/deepseek-v4.1-flash:1017|"$TPID"/deepseek-v4.1-flash|"$TPID"/glm-5.3-flash|"$TPID"/glm-5.3|"$TPID"/kimi-k3|"$TPID"/gemma4:31b|ollama-local/*)
-        echo "[addon][WARN] provider=third_party but a model slot is still '$_s', which your service almost certainly does not have - set crush_large_model_custom / crush_small_model_custom to $TPID/<model id>" ;;
+        echo "[addon][WARN] provider=third_party but a model slot is still '$_s', which your service almost certainly does not have - set crush_large_model_custom / crush_small_model_custom / crush_deep_model_custom to $TPID/<model id>" ;;
     esac
   done
 fi
@@ -828,7 +932,7 @@ fi
 
 # Absent/false -> off (matches the config.yaml default since 1.0.33). Never
 # rewritten here: a value the user saved is the Supervisor's to keep.
-AUTO_UPDATE=$(jq -r '.auto_update_crush // false' /data/options.json)
+AUTO_UPDATE="${_oopts[13]:-false}"
 if [ "$AUTO_UPDATE" = "true" ]; then
   # The tarball is executed as root the moment it is unpacked, so an update is
   # only taken when YOU pin it: crush_update_version (one exact release) and
@@ -839,8 +943,8 @@ if [ "$AUTO_UPDATE" = "true" ]; then
   # a LOCAL copy. NB the release asset is crush_<ver>_Linux_<arch>.tar.gz with
   # the binary at crush_<ver>_Linux_<arch>/crush INSIDE the tarball (same as
   # the Dockerfile build path).
-  NEW_VER=$(printf '%s' "${CRUSH_UPDATE_VERSION:-$(jq -r '.crush_update_version // ""' /data/options.json)}" | tr -d 'v[:space:]')
-  UPD_SHA=$(printf '%s' "${CRUSH_UPDATE_SHA256:-$(jq -r '.crush_update_sha256 // ""' /data/options.json)}" | tr -d '[:space:]')
+  NEW_VER=$(printf '%s' "${CRUSH_UPDATE_VERSION:-${_oopts[14]:-}}" | tr -d 'v[:space:]')
+  UPD_SHA=$(printf '%s' "${CRUSH_UPDATE_SHA256:-${_oopts[15]:-}}" | tr -d '[:space:]')
   case "$NEW_VER" in *[!0-9.]*) NEW_VER="" ;; esac
   if [ -z "$NEW_VER" ] || ! is_sha256 "$UPD_SHA"; then
     echo "[addon][WARN] auto_update_crush is on but crush_update_version / crush_update_sha256 are missing or invalid - update SKIPPED, keeping the built-in crush $BUILT_VERSION"

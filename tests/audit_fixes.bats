@@ -86,6 +86,16 @@ CRUSH_E=a&b"
   [ "$(redact_url 'http://tok@h.invalid')" = 'http://h.invalid' ]
 }
 
+@test "redact_url strips a password that contains a slash, not just up to the slash" {
+  [ "$(redact_url 'https://user:pa/ss@host.example.com/x')" = 'https://host.example.com/x' ]
+  [ "$(redact_url 'https://u:pa/ss@host.example.com')" = 'https://host.example.com' ]
+  # a path may legally contain '@'; taking the LAST '@' never leaks the
+  # userinfo (the path is shortened, which is fine for a log line)
+  r=$(redact_url 'https://u:p@a.example.com/b@c')
+  [ "$r" = 'https://c' ]
+  [[ "$r" != *'u:p'* ]]
+}
+
 # ── curl_guard ───────────────────────────────────────────────────────────
 @test "curl_guard: https stays https on redirects; http may go to http or https; max 2 hops" {
   curl_guard https://h.invalid/x
@@ -131,6 +141,34 @@ RC
   grep -qx 'model large ollama-cloud/m --reasoning-effort low' "$crushrc"
 }
 
+@test "apply_reasoning_effort keeps a line's '#' comment and '&' literal (BUG-1 sed-program injection)" {
+  # The old code interpolated the whole rc line into a sed s#^LINE$#...#:
+  # a '#' ended the expression (sed failed, the error was swallowed), and an
+  # '&' was expanded to the whole match. The flag is now rewritten by line
+  # NUMBER, so rc content is never parsed as sed syntax.
+  cat > "$crushrc" <<'RC'
+model large ollama-cloud/m --reasoning-effort low # keep & this
+model large ollama-cloud/n --reasoning-foo x
+RC
+  apply_reasoning_effort large max
+  grep -qxF 'model large ollama-cloud/m --reasoning-effort max # keep & this' "$crushrc"
+  # only the first slot line is touched
+  grep -qxF 'model large ollama-cloud/n --reasoning-foo x' "$crushrc"
+}
+
+@test "apply_reasoning_effort inserts the flag BEFORE a trailing comment when the line has none" {
+  printf 'model large ollama-cloud/m --default-max-tokens 4096 # keep & me\n' > "$crushrc"
+  apply_reasoning_effort large high
+  grep -qxF 'model large ollama-cloud/m --default-max-tokens 4096 --reasoning-effort high # keep & me' "$crushrc"
+}
+
+@test "apply_reasoning_effort rejects an unsupported effort and leaves the rc untouched" {
+  printf 'model large ollama-cloud/m --reasoning-effort high\n' > "$crushrc"
+  run apply_reasoning_effort large bogus
+  [ "$status" -ne 0 ]
+  grep -qxF 'model large ollama-cloud/m --reasoning-effort high' "$crushrc"
+}
+
 # ── discovery toggle ─────────────────────────────────────────────────────
 fallback_rc() {
   cat > "$crushrc" <<'RC'
@@ -172,8 +210,18 @@ RC
 }
 
 @test "local_ollama_url is read from options.json and validated before use" {
-  grep -q "jq -r '.local_ollama_url" "$REPO/charm-crush/rootfs/run.sh"
+  # read once in the batched scalar-options jq call (one spawn per boot)
+  grep -qF '(.local_ollama_url // "")' "$REPO/charm-crush/rootfs/run.sh"
   grep -q 'safe_url "local_ollama_url\|val_check "$LOCAL_OLLAMA_URL" safe_url' "$REPO/charm-crush/rootfs/run.sh"
+}
+
+@test "scalar options are read in one jq batch, not one spawn per option" {
+  # each of these used to be its own `jq -r '.field'` on /data/options.json
+  R="$REPO/charm-crush/rootfs/run.sh"
+  [ "$(grep -cF "jq -r '.provider" "$R")" -eq 0 ]
+  [ "$(grep -cF "jq -r '.third_party_base_url" "$R")" -eq 0 ]
+  [ "$(grep -cF "jq -r '.auto_update_crush" "$R")" -eq 0 ]
+  grep -qF "mapfile -d '' -t -- _oopts" "$R"
 }
 
 @test "run.sh removes an mcp server's old line only after validation" {
@@ -181,6 +229,93 @@ RC
   first=$(grep -n 'mcp_remove "\$MCP_NAME"' "$REPO/charm-crush/rootfs/run.sh" | head -1 | cut -d: -f1)
   validated=$(grep -n 'neither url nor command set' "$REPO/charm-crush/rootfs/run.sh" | head -1 | cut -d: -f1)
   [ "$first" -gt "$validated" ]
+}
+
+@test "config_version_verdict prints every documented verdict (EFF-3 background probe)" {
+  run config_version_verdict 0 1 5 ""
+  [ "$output" = "[addon] central config not in use - no config-version to check" ]
+  run config_version_verdict 1 1 7 7
+  [ "$output" = "[addon] crush config-version 7 - current" ]
+  run config_version_verdict 1 1 7 8
+  [[ "$output" == *"template=7"* ]]
+  [[ "$output" == *"OUT OF SYNC"* ]]
+  run config_version_verdict 1 0 7 8
+  [[ "$output" == *"STALE"* ]]
+  [[ "$output" == *"installed=7"* ]]
+  run config_version_verdict 1 1 "" ""
+  [[ "$output" == *"unreachable"* ]]
+  [[ "$output" == *"installed stamp: none"* ]]
+}
+
+@test "run.sh performs the config-version fetch in a background subshell (EFF-3)" {
+  R="$REPO/charm-crush/rootfs/run.sh"
+  grep -qA1 'config_version_verdict "\$CONFIG_FETCH"' "$R"
+  # the verdict call must be the last line before the subshell is backgrounded
+  [ "$(grep -A1 'config_version_verdict "\$CONFIG_FETCH"' "$R" | tail -1)" = ") &" ]
+  # no synchronous assignment survives
+  [ "$(grep -c '^CV_CENTRAL=' "$R")" -eq 0 ]
+}
+
+# ── mcp token prefetch (EFF-4), claim ordering (BUG-3), env scrub (SEC-4) ─
+@test "run.sh prefetches token_urls in parallel and passes each entry its file (EFF-4)" {
+  R="$REPO/charm-crush/rootfs/run.sh"
+  grep -qF '( mcp_token_download "$_pf_url" > "${MCP_PREFETCH_FILE[$_pf_url]}" ) &' "$R"
+  grep -qF 'wait "${_pf_pids[@]}"' "$R"
+  grep -qF 'mcp_token_fetch "$MCP_NAME" "$MCP_TOK" "$MCP_TOK_URL" "$_mcp_pf"' "$R"
+  grep -qF '_mcp_pf=${MCP_PREFETCH_FILE[$MCP_TOK_URL]:-}' "$R"
+  # the 0700 directory (0600 token files) is removed once the merge is done
+  grep -qF 'rm -rf "$MCP_PREFETCH_DIR"' "$R"
+}
+
+@test "mcp_token_fetch uses an EXISTING prefetch file, even an empty one" {
+  # mcp_token_fetch lives in run.sh (it needs the disti credential arrays),
+  # so load just that function and stub the network side. The prefetch file
+  # is authoritative: an empty file means "the fetch yielded nothing" and
+  # must NOT trigger another serial fetch.
+  R="$REPO/charm-crush/rootfs/run.sh"
+  eval "$(awk '/^mcp_token_fetch\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$R")"
+  mcp_token_download() { echo NETWORK >> "$TMP/dl.log"; printf 'from-network'; }
+  warn_plain_http() { :; }
+  printf 'tok123\n\n' > "$TMP/ok"
+  MCP_TOK=; mcp_token_fetch x "" "http://h.invalid/t" "$TMP/ok"
+  [ "$MCP_TOK" = "tok123" ]
+  : > "$TMP/empty"
+  MCP_TOK=; mcp_token_fetch x "" "http://h.invalid/t" "$TMP/empty"
+  [ -z "$MCP_TOK" ]
+  [ ! -e "$TMP/dl.log" ]
+  # a MISSING file (prefetch failed to start) falls back to the network
+  MCP_TOK=; mcp_token_fetch x "" "http://h.invalid/t" "$TMP/missing"
+  [ "$MCP_TOK" = "from-network" ]
+  # an inline token never touches either path
+  MCP_TOK=; mcp_token_fetch x INLINE "http://h.invalid/t" "$TMP/ok"
+  [ "$MCP_TOK" = "INLINE" ]
+}
+
+@test "run.sh claims an MCP token name only at the export, after that entry's validation (BUG-3)" {
+  R="$REPO/charm-crush/rootfs/run.sh"
+  [ "$(grep -c 'mcp_token_claim "\$MCP_NAME"' "$R")" -eq 2 ]
+  neither=$(grep -n 'neither url nor command set' "$R" | head -1 | cut -d: -f1)
+  httpclaim=$(grep -n 'mcp_token_claim "\$MCP_NAME"' "$R" | sed -n 1p | cut -d: -f1)
+  stdioclaim=$(grep -n 'mcp_token_claim "\$MCP_NAME"' "$R" | sed -n 2p | cut -d: -f1)
+  [ "$httpclaim" -gt "$neither" ]
+  # the stdio claim follows the args/timeout validation that used to be
+  # skipped when an earlier invalid entry had already claimed the variable
+  args=$(grep -n 'args must be a JSON array' "$R" | head -1 | cut -d: -f1)
+  timeout=$(grep -n 'timeout must be numeric' "$R" | head -1 | cut -d: -f1)
+  [ "$stdioclaim" -gt "$args" ]
+  [ "$stdioclaim" -gt "$timeout" ]
+}
+
+@test "run.sh unsets the disti credential after the last fetch that uses it (SEC-4)" {
+  R="$REPO/charm-crush/rootfs/run.sh"
+  unsetline=$(grep -n 'unset -v DISTI_TOKEN' "$R" | head -1 | cut -d: -f1)
+  [ -n "$unsetline" ]
+  lastuse=$(grep -n 'DISTI_CURL\[@\]' "$R" | tail -1 | cut -d: -f1)
+  [ "$unsetline" -gt "$lastuse" ]
+  # ttyd (and every crush MCP child) is exec'd afterwards, so the token is
+  # not in the session environment
+  ttyd=$(grep -n '^exec ttyd' "$R" | head -1 | cut -d: -f1)
+  [ "$unsetline" -lt "$ttyd" ]
 }
 
 # ── model ids are one word ───────────────────────────────────────────────
@@ -212,8 +347,44 @@ RC
   grep -q '^  osc52_autocopy: false' "$REPO/charm-crush/config.yaml"
 }
 
+@test "touchbar Copy reads only the visible viewport and sets no unused CSS variable" {
+  j="$REPO/charm-crush/rootfs/touchbar.js"
+  grep -qF 'var start = buf.viewportY || 0;' "$j"
+  grep -qF 'var end = t.rows ? start + t.rows : buf.length;' "$j"
+  # the whole-buffer loop serialised up to 20k lines on the UI thread
+  [ "$(grep -c 'for (var i = 0; i < buf.length; i++)' "$j")" -eq 0 ]
+  # --hassbar-h was set but never read (BAR_H is interpolated directly)
+  [ "$(grep -c -- '--hassbar-h' "$j")" -eq 0 ]
+}
+
+@test "CI checks workflow/metadata/doc changes and the secret scan has no whole-line exemption" {
+  w="$REPO/.github/workflows/ci.yml"
+  for p in '.github/workflows/**' '.github/dependabot.yml' 'repository.json' '*.md'; do
+    [ "$(grep -cF "'$p'" "$w")" -eq 2 ]
+  done
+  # REUSE-3: the provider formats live in the tested script, not inline in the
+  # workflow, and the scan still has no whole-line exemption (the ingress
+  # address alone is stripped and the rest of the line re-checked).
+  s="$REPO/.github/scripts/secret_scan.sh"
+  grep -qF 'bash .github/scripts/secret_scan.sh' "$w"
+  ! grep -q 'grep -vE' "$w" "$s"
+  grep -qF "ALLOW='172\.30\.32\.2([^0-9]|\$)'" "$s"
+  for p in 'sk-ant-api' 'gh[pousr]_' 'github_pat_' 'AK[I]A' 'AS[I]A' 'AIz[a]' 'xox[baprs]' 'PRIVATE KE[Y]'; do
+    grep -qF "$p" "$s"
+  done
+}
+
 @test "Dockerfile fails on an unknown BUILD_ARCH and CI recency gate covers shipped files" {
   grep -q 'unsupported BUILD_ARCH' "$REPO/charm-crush/Dockerfile"
   grep -q 'rootfs/touchbar.js' "$REPO/.github/workflows/ci.yml"
   ! grep -q '^auth_api:' "$REPO/charm-crush/config.yaml"
+}
+
+@test "the image no longer ships nodejs/npm and the docs say so" {
+  ! grep -qE '^[[:space:]]*(nodejs|npm)[[:space:]]*\\?$' "$REPO/charm-crush/Dockerfile"
+  # the removal is a documented limitation, not a silent surprise
+  grep -qF 'Node.js and npm are **not** installed' "$REPO/charm-crush/DOCS.md"
+  grep -qF 'Node.js and npm are **not** installed' "$REPO/README.md"
+  # and nothing still offers an npx-based MCP server as an example
+  ! grep -riE '"(command|args)"[^]}]*npx' "$REPO/charm-crush/DOCS.md"
 }

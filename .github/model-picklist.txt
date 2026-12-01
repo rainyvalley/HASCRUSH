@@ -1,0 +1,15 @@
+# Single source for the model picklist (REUSE-2).
+#
+# Every `crush_{large,small,deep}_model` schema list in charm-crush/config.yaml,
+# the third-party warning's model alternation in charm-crush/rootfs/run.sh,
+# and the fallback crushrc's `model add` registrations must agree with this
+# file, in this order. `.github/scripts/check_model_picklist.py` fails CI when
+# one copy drifts; edit this file first, then run the checker to see the rest.
+#
+# One model id per line. Blank lines and lines starting with '#' are ignored.
+ollama-cloud/deepseek-v4.1-flash:1017
+ollama-cloud/deepseek-v4.1-flash
+ollama-cloud/glm-5.3-flash
+ollama-cloud/glm-5.3
+ollama-cloud/kimi-k3
+ollama-cloud/gemma4:31b

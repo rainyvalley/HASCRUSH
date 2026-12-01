@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.111] - 2026-11-30
+
+### Security
+- **A password containing `/` in a config or key URL can no longer reach the
+  start-up log.** The log redaction used to cut the user info at the first
+  slash, printing the rest of the password; it now removes everything up to
+  the last `@` of the URL.
+- **The one-time import of a pre-1.0.51 `/homeassistant/.crushdata/` is
+  decided on the first start only.** If that folder did not exist then, a
+  copy created later is never imported - that shared folder is writable by
+  other add-ons. Users who still have the old folder get the same copy on
+  their next start, then it is no longer read.
+- **A third-party key is only activated after the Crush config has been
+  rewritten and verified.** The provider remap now replaces the `--base-url`
+  value structurally (whatever its quoting) and checks that the resulting
+  line names exactly your configured URL. If that cannot be done safely, it
+  logs an ERROR, leaves the file untouched and does not export the key, so a
+  malformed or hand-edited config can no longer send it to the old host.
+- **`disti_token` is removed from the environment after the token fetches.**
+  The ttyd session used to inherit it for its whole lifetime.
+- **The guardrails block in `CRUSH.md` is rewritten on every start.** A file
+  that still had the two limit comments around an empty or edited block was
+  treated as already protected; the fixed text is now written unconditionally
+  between the markers.
+- **The reasoning-effort flag is applied by line**, so a `#` comment or an
+  `&` on the affected `model large` line no longer stops the rewrite or mangles
+  the line.
+
+### Changed
+- **The model picklists now match what the built-in config registers.** The
+  single list in `.github/model-picklist.txt` is checked against the schema,
+  the defaults, the third-party warning and the fallback Crush config; the
+  missing `ollama-cloud/kimi-k3` entry is now registered, so selecting it
+  works with model discovery off.
+- **`nodejs` and `npm` are no longer installed.** Nothing in the add-on or
+  the documentation used them. A `stdio` MCP entry that starts with `npx` will
+  not run; command entries using `socat`, `bash` or `curl` are unaffected.
+- **MCP token URLs are fetched in parallel, with one 10-second budget for all
+  of them.** Starts with several token servers no longer wait ten seconds per
+  URL.
+- **The central config-version check runs in the background.** It no longer
+  delays start-up by up to five seconds; its log line can appear just after
+  the start-up banner.
+- **`README.md` is generated from `charm-crush/DOCS.md`** and CI fails when it
+  is stale. The version-line parser is shared by the bump script and the
+  changelog gate (quotes are optional in both). CI also verifies hadolint and
+  actionlint against hashes committed in `.github/checksums.txt` instead of a
+  checksum file from the same release, parses `build.yaml` with a YAML parser
+  that fails instead of falling back, scans for common provider key formats,
+  and opens a real connection to the ingress gate from a helper container.
+
+### Fixed
+- **A failed rewrite of the Crush config can no longer leave it empty or
+  partial.** The rewritten file is staged next to the real one and renamed
+  into place; on failure the original is kept and a warning is logged.
+  Temporary files are always removed.
+- **An MCP entry whose continuation line ends in a backslash followed by
+  spaces is now removed in full** instead of leaving orphaned lines.
+- **A central config file is only accepted when it actually defines
+  providers or models** - merely mentioning `crushrc` used to be enough.
+- **The third-party provider warning now also covers the deep model slot**
+  and names all three `*_model_custom` options.
+- **Copy on the touch bar reads only the visible screen** instead of the
+  whole scrollback, so it stays responsive in long sessions.
+- **A token name is claimed only after a stdio entry passes validation.** An
+  invalid entry used to reserve its token variable, so a later valid entry
+  with the same name was silently skipped.
+
 ## [1.0.110] - 2026-11-30
 
 ### Build

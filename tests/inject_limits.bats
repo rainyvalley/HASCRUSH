@@ -35,11 +35,38 @@ teardown() { teardown_tmp; }
   [[ "$(tail -1 "$CRUSH_MD")" == 'custom content' ]]
 }
 
-@test "inject_limits is a no-op when BOTH markers are present (user edits kept)" {
+@test "inject_limits rewrites the marker REGION even when both markers are present" {
+  # This test used to pin the old "no-op when both markers exist" behaviour.
+  # That rule treated the markers as proof the guardrails were intact, so a
+  # planted or gutted block (markers only, or the body replaced with weaker
+  # text) suppressed the real limits forever - suppression, not duplication,
+  # is the attack. The region between the markers is now regenerated on every
+  # start; user text outside the markers is still kept.
   CRUSH_MD="$TMP/CRUSH.md"
-  printf "$LIMITS_START
-user-edited guardrails
-$LIMITS_END\n" > "$CRUSH_MD"
+  printf 'intro kept\n%s\nuser-edited guardrails\n%s\nafter kept\n' \
+    "$LIMITS_START" "$LIMITS_END" > "$CRUSH_MD"
+  inject_limits
+  grep -qF 'intro kept' "$CRUSH_MD"
+  grep -qF 'after kept' "$CRUSH_MD"
+  grep -qF '## Hard Limits (stand-in body)' "$CRUSH_MD"
+  [[ "$(grep -cF "$LIMITS_START" "$CRUSH_MD")" -eq 1 ]]
+  [[ "$(grep -cF "$LIMITS_END" "$CRUSH_MD")" -eq 1 ]]
+  ! grep -qF 'user-edited guardrails' "$CRUSH_MD"
+}
+
+@test "inject_limits replaces an EMPTY planted marker pair with the real block" {
+  CRUSH_MD="$TMP/CRUSH.md"
+  printf '# Title\n%s\n%s\n## Notes\ntext\n' "$LIMITS_START" "$LIMITS_END" > "$CRUSH_MD"
+  inject_limits
+  grep -qF '## Hard Limits (stand-in body)' "$CRUSH_MD"
+  grep -qF '## Notes' "$CRUSH_MD"
+  [[ "$(grep -cF "$LIMITS_START" "$CRUSH_MD")" -eq 1 ]]
+}
+
+@test "inject_limits is idempotent: a second run changes nothing" {
+  CRUSH_MD="$TMP/CRUSH.md"
+  printf 'intro\n## Notes\ntext\n' > "$CRUSH_MD"
+  inject_limits
   before="$(cat "$CRUSH_MD")"
   inject_limits
   [[ "$(cat "$CRUSH_MD")" == "$before" ]]

@@ -89,3 +89,13 @@ mcp add cad --args TCP:192.0.2.7:3010
 model large glm
 EOF
 }
+
+@test "mcp_sanitize leaves the crushrc intact, fails, and removes its temp file when it cannot stage" {
+  printf 'mcp add x --type http --url "http://m"\nmodel large glm\n' > "$crushrc"
+  mkdir "$crushrc.new"          # cp onto a directory must fail
+  run mcp_sanitize
+  [ "$status" -ne 0 ]
+  [ "$(cat "$crushrc")" = 'mcp add x --type http --url "http://m"
+model large glm' ]
+  [ ! -e "/tmp/mcp_sanitize.$$" ]
+}
