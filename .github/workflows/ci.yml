@@ -128,7 +128,7 @@ jobs:
           bash .github/scripts/check_changelog.sh
 
       - name: Official add-on validation (frenck action-app-linter)
-        uses: frenck/action-app-linter@b9cfd1bc62ba60d2c4fc96317b5f7ada5923f4a7 # v2.21.1
+        uses: frenck/action-app-linter@479f4f053b96ed00a83ce2c7d8f858e22475aa98 # v2.21.3
         with:
           path: ./charm-crush
         # Supplement to the completeness check above, not a replacement: this
