@@ -49,7 +49,7 @@ Set these in the add-on's **Configuration** tab. Most changes apply when you res
 | `provider` | `ollama` | `ollama` for Ollama Cloud (and a LAN server). `third_party` for any OpenAI-compatible service. |
 | `ollama_api_key` | empty | Your Ollama Cloud key. Hidden in the form. Wins over `ollama_key_url`. |
 | `ollama_key_url` | empty | A URL that returns one line, `OLLAMA_API_KEY=...`. Used when `ollama_api_key` is empty. |
-| `local_ollama_url` | empty | Your own Ollama server, for example `http://my-host:11434/v1`. Adds the `ollama-local` provider; its models reach the in-terminal picker through discovery. Leave empty to keep the add-on cloud-only. |
+| `local_ollama_url` | empty | Your own Ollama server, for example `http://my-host:11434/v1`. The add-on's built-in config adds the `ollama-local` provider, and its models reach the in-terminal picker through discovery. A central `crush_config_url` template is not changed; it only receives the URL as `$LOCAL_OLLAMA_URL`, so add the provider line there (see [Central config](#central-config)). Leave empty to keep the add-on cloud-only. |
 | `third_party_base_url` | empty | With `third_party`: the service URL, for example `https://openrouter.ai/api/v1`. |
 | `third_party_api_key` | empty | With `third_party`: its key. Hidden in the form. |
 | `disti_token` | empty | A password sent as an `X-Disti-Token` header when fetching `ollama_key_url` or an MCP `token_url`, for config servers that need it. Hidden in the form. |
@@ -65,7 +65,7 @@ Set these in the add-on's **Configuration** tab. Most changes apply when you res
 | `crush_deep_model` | `ollama-cloud/deepseek-v4.1-flash:1017` | A model added to the picker for hard problems. Crush does not use it until you pick it. |
 | `crush_deep_model_custom` | empty | Any model id. Wins over the list when set. |
 | `crush_reasoning_effort` | `high` | How hard the main model thinks: `low`, `high` or `max`. Does not change the helper model. |
-| `crush_discover_models` | `true` | Add every model your providers offer to the picker. Turn off to show only models listed in the config. |
+| `crush_discover_models` | `true` | Add every model your providers offer to the picker. Turn off to show only models listed in the config. A fetched `crush_config_url` template controls discovery itself: add `--discover-models true` to its `provider add` lines. |
 
 A model id looks like `provider/model`, with letters, digits and `. _ : / @ + -` only.
 
@@ -93,7 +93,7 @@ The three slots default to `ollama-cloud/deepseek-v4.1-flash:1017`. A one-time m
 | `touch_bar_offset` | `0` | Lift the bar above the on-screen keyboard by this many pixels (-400 to 400). `0` picks -40 on iPhone and iPad, 0 elsewhere. |
 | `osc52_autocopy` | `false` | `false`: when Crush or tmux copies text, a notice with a **Copy** button appears and nothing changes until you tap it. `true`: the text is copied silently. |
 | `touch_bar_debug` | `false` | Show a line of numbers above the bar. Turn on only if the bar sits in the wrong place. |
-| `working_directory` | `/homeassistant` | Where Crush starts. Must be under `/homeassistant`, `/config`, `/share`, `/media`, `/ssl` or `/backup`, otherwise `/homeassistant` is used. This only picks the start folder. It does not stop Crush opening other paths. |
+| `working_directory` | `/homeassistant` | Where Crush starts. Must be under `/homeassistant`, `/config`, `/share` or `/media`, otherwise `/homeassistant` is used. Crush writes its database under the start folder, so the read-only `/ssl` and `/backup` mounts cannot be used (you can still read them from the terminal). This only picks the start folder. It does not stop Crush opening other paths. |
 | `session_persistence` | `true` | Keep the session after you disconnect. |
 
 ### Updates
@@ -158,7 +158,7 @@ MCP servers give Crush extra tools. Put them all in the `mcp_servers` option as 
 | Command with a token | A command entry with `token` or `token_url`. The token is sent as the first line on the command's input. Use it for a relay such as `socat` to a bridge that wants a token first. |
 
 - A name may use letters, digits, `_` and `-`.
-- If a token URL returns nothing, the server is added without a token and the log says so. Token URLs are fetched at the same time, with 10 seconds for all of them together, not for each one.
+- If a token URL returns nothing, or fails (network error or a non-2xx response), the server is added without a token; the log names the failed URL and why, without printing the response body. Token URLs are fetched at the same time, with 10 seconds for all of them together, not for each one.
 - A command entry runs inside the add-on. `socat`, `bash`, `curl`, `git` and the `ha` command are available; Node.js and npm are **not** installed, so a command that starts with `npx` will not run.
 - An entry with invalid JSON, a bad name, a bad URL or a bad argument is skipped with a warning. The other entries still apply, and the skipped server's existing line in the config is left as it was.
 - A token pasted in `mcp_servers` is visible in the Configuration tab. Prefer `token_url`.
@@ -169,7 +169,13 @@ For a memory server, use the same `user_id` in every client that should share on
 
 ## Central config
 
-`crush_config_url` is the address of a Crush config file that several machines can share. It is fetched at every start. Keep keys out of it; it reads them from the environment.
+`crush_config_url` is the address of a Crush config file that several machines can share. It is fetched at every start. Keep keys out of it: it is a shell script, and the add-on exports these values into its environment:
+
+- `LOCAL_OLLAMA_URL` — the `local_ollama_url` option. The add-on does **not** add the `ollama-local` provider line for a central template; include it yourself:
+  `provider add ollama-local --type ollama --base-url "$LOCAL_OLLAMA_URL" --discover-models true`
+- `MCP_TOKEN_<name>` — one variable per token-bearing `mcp_servers` entry.
+- `HA_URL`, `HA_TOKEN` and `SUPERVISOR_TOKEN` — the Supervisor API.
+- `OLLAMA_API_KEY` — only with `provider: third_party` (where it holds that provider's key). Otherwise the add-on does not export it: the template must resolve the key itself, from `/data/options.json` (`.ollama_api_key`) and then `$HOME/.config/crush/ollama.env`. The built-in config does exactly that; copy those lines if your template needs the cloud key.
 
 **The file is a shell script that runs as root in the add-on. Pin its SHA-256.**
 
@@ -232,7 +238,7 @@ The add-on has the Supervisor **manager** role. Some calls are refused on purpos
 | Admin-only endpoints | 403 | Needs the admin role, which this add-on does not have. |
 | Docker socket | not available | The add-on has no Docker access. (The `docker` command is installed but cannot connect.) |
 
-At each start the log prints OK or `DENIED <code>` for the Supervisor and Core checks. A starter `CRUSH.md` is written once to `/config/crushdata/` with these limits so Crush stops retrying refused calls. Your edits to it are kept.
+At each start the log prints OK or `DENIED <code>` for the Supervisor and Core checks. A starter `CRUSH.md` is written to `/config/crushdata/` with these limits so Crush stops retrying refused calls. The limits block between the `hasscrush-limits` markers is regenerated on every start; your own text outside that block is kept.
 
 ## Where files are kept
 
@@ -281,8 +287,8 @@ The copy helpers load even when `touch_bar` is off. Silent copying needs the pag
 |---|---|---|
 | "Choose a model" screen at first launch | No config or key was found. | Check the log for `[addon]` lines. Set `ollama_api_key`, or check `crush_config_url`. |
 | `Unauthorized` in Crush | The key is wrong or old. | Set `ollama_api_key` and restart. |
-| `local_ollama_url` set, but no local models | The URL was rejected or the server is unreachable. | Look for `local_ollama_url failed charset validation` in the log. Use `http://host:11434/v1`. |
-| A model is missing from the picker | Discovery is off or the list is old. | Turn on `crush_discover_models` and restart. For prices or limits, add a `model add` line. |
+| `local_ollama_url` set, but no local models | The URL was rejected, the server is unreachable, or a central config does not register the provider. | Look for `local_ollama_url failed charset validation` or `does not register an ollama-local provider` in the log. Use `http://host:11434/v1`; with `crush_config_url`, add the `provider add ollama-local` line described under [Central config](#central-config). |
+| A model is missing from the picker | Discovery is off or the list is old. | Turn on `crush_discover_models` and restart. With a central `crush_config_url` template, add `--discover-models true` to its provider lines instead: the add-on does not change a fetched template. For prices or limits, add a `model add` line. |
 | Log says `has lines that were SKIPPED` | The env file has a line the add-on will not read. | Check the name against [the list](#environment-variables-and-the-env-file) and the value rules. |
 | Log says `central config NOT fetched` or `HASH MISMATCH` | `crush_config_url` is `http://`, `crush_config_sha256` is missing, or the file changed. | Fix the option, or update `crush_config_sha256` to the new file's hash. The last good config stays in use. |
 | Log says `could not be remapped safely` | The config's `provider add ollama-cloud` line has no single `--base-url`, or it is malformed. | Fix that line (or use the add-on's own config). The key was not activated. |

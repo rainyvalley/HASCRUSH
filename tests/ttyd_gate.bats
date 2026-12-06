@@ -20,7 +20,7 @@ CFG="$(cd "$(dirname "${BATS_TEST_FILENAME}")/.." && pwd)/charm-crush/config.yam
 }
 
 @test "ttyd listens on loopback only and keeps the header check" {
-  mapfile -t a < <(ttyd_args 14 'background=#000' tmux new-session -A -s crush)
+  mapfile -t a < <(ttyd_args 14 '{"background":"#000000"}' tmux new-session -A -s crush)
   s=" ${a[*]} "
   [[ "$s" == *" --interface 127.0.0.1 "* ]]
   [[ "$s" == *" --port 7682 "* ]]
@@ -31,15 +31,33 @@ CFG="$(cd "$(dirname "${BATS_TEST_FILENAME}")/.." && pwd)/charm-crush/config.yam
 }
 
 @test "ttyd argv ends with the shell command, theme and font passed through" {
-  mapfile -t a < <(ttyd_args 16 'background=#fff' bash --login)
+  mapfile -t a < <(ttyd_args 16 '{"background":"#ffffff","foreground":"#000000","cursor":"#111111"}' bash --login)
   n=${#a[@]}
   [ "${a[n-2]}" = bash ] && [ "${a[n-1]}" = "--login" ]
   [[ " ${a[*]} " == *" fontSize=16 "* ]]
-  [[ " ${a[*]} " == *" theme=background=#fff "* ]]
+  # ttyd JSON-parses the -t value and its client only merges an Object; a
+  # `background=#...` string is dropped and the default palette stays.
+  [[ " ${a[*]} " == *' theme={"background":"#ffffff","foreground":"#000000","cursor":"#111111"} '* ]]
+}
+
+@test "run.sh builds the ttyd theme as a JSON object for both palettes" {
+  # Pin the value actually handed to ttyd: terminal_theme (config.yaml) is
+  # inert unless this parses as JSON. `background=#...` (the old wire format)
+  # silently left ttyd's default palette in place.
+  mapfile -t palettes < <(grep -oE "COLORS='\{[^']*\}'" "$RUN" | sed "s/^COLORS='//; s/'$//")
+  [ "${#palettes[@]}" -eq 2 ]
+  for p in "${palettes[@]}"; do
+    printf '%s' "$p" | python3 -c '
+import json, sys
+o = json.load(sys.stdin)
+assert set(o) >= {"background", "foreground", "cursor"}, o
+assert all(v.startswith("#") for v in o.values()), o
+'
+  done
 }
 
 @test "touch bar rides ttyd's custom index option: --index precedes the shell command" {
-  mapfile -t a < <(ttyd_args 14 'background=#000' --index /tmp/ttyd-touchbar.html tmux new-session -A -s crush)
+  mapfile -t a < <(ttyd_args 14 '{"background":"#000000"}' --index /tmp/ttyd-touchbar.html tmux new-session -A -s crush)
   s=" ${a[*]} "
   [[ "$s" == *' --index /tmp/ttyd-touchbar.html '* ]]
   [[ "$s" != *' 7681 '* ]]

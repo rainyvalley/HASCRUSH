@@ -347,8 +347,16 @@
 
   /* Browser refused a hands-off write: keep the text behind a tap, because a
    * tap is a user gesture and may copy where the OSC 52 arrival could not. */
-  function clipToast(text, asked) {
+  var clipToastTimer = null;
+  /* One timer for the toast: a second copy prompt inside the 20 s window used
+   * to be deleted by the FIRST prompt's still-pending timer. Every removal
+   * path clears the timer and scheduling replaces any old one. */
+  function dropToast() {
+    if (clipToastTimer) { clearTimeout(clipToastTimer); clipToastTimer = null; }
     removeEl('hassbar-toast');
+  }
+  function clipToast(text, asked) {
+    dropToast();
     var c = COLORS;
     var wrap = document.createElement('div');
     wrap.id = 'hassbar-toast';
@@ -371,13 +379,13 @@
       ';color:' + c.fg + ';font:600 13px/1 system-ui,sans-serif;cursor:pointer;';
     btn.style.cssText = bs; x.style.cssText = bs;
     btn.onclick = function () {
-      if (execCopy(text)) removeEl('hassbar-toast');
-      else { removeEl('hassbar-toast'); copyBox(text); }
+      if (execCopy(text)) dropToast();
+      else { dropToast(); copyBox(text); }
     };
-    x.onclick = function () { removeEl('hassbar-toast'); };
+    x.onclick = function () { dropToast(); };
     wrap.appendChild(label); wrap.appendChild(btn); wrap.appendChild(x);
     document.body.appendChild(wrap);
-    setTimeout(function () { removeEl('hassbar-toast'); }, 20000);
+    clipToastTimer = setTimeout(function () { clipToastTimer = null; removeEl('hassbar-toast'); }, 20000);
   }
 
   /* Last resort and the Copy button's no-selection view: the text in a

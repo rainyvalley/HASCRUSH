@@ -66,7 +66,7 @@ Local CI validation needs `pyyaml` (pip install).
 
 `validate` job: YAML + schema/translations completeness; `bash -n` and `shellcheck -S error` on run.sh + lib.sh (a full advisory report runs too); `bats tests/`; hadolint (checksum-verified binary, rules waived in `charm-crush/.hadolint.yaml`); actionlint (checksum-verified); the **changelog gate** (`.github/scripts/check_changelog.sh`: `charm-crush/CHANGELOG.md` needs `## [Unreleased]` and a `## [<config.yaml version>]` section; local files only, tested by `tests/changelog_gate.bats`); the **version-bump recency gate** (run.sh, lib.sh and the Dockerfile must not have a commit newer than the last config.yaml commit - see Release process); frenck's official add-on linter; and the **secret scan** (API-key prefixes and RFC 1918 addresses in every tracked text file, `.github` included). `build` job (both arches, QEMU): image build, binary smoke test (crush, ttyd, ha), and a boot-surface smoke test that boots the image with a stub `/data/options.json` (third-party provider, mem0, a hyphenated http entry, a stdio entry) and asserts on the GENERATED crushrc.
 
-Third-party actions are pinned by commit SHA (tag kept as a trailing comment); downloaded binaries (ttyd, crush, ha CLI, hadolint, actionlint) are verified by sha256. Bumping any of them means updating the pin and the hash together.
+Third-party actions are pinned by commit SHA (tag kept as a trailing comment); downloaded binaries (ttyd, crush, ha CLI, hadolint, actionlint) and the bats test runner are verified by sha256, and pyyaml is installed at an exact version. Bumping any of them means updating the pin and the hash together.
 
 ## Release process (implicit convention)
 

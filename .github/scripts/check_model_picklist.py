@@ -12,6 +12,11 @@ never declared. The copies are:
   6.   the fallback crushrc's `model add <id>` lines (superset: the local,
      conditional vision model is not part of the picklist)
 
+Every `model add` registration the fallback writes must also carry
+--default-max-tokens, local/custom ids included: a slot selected by id gets no
+flags from apply_model_slot, and no output limit breaks session title
+generation ("max_tokens must be positive, got: 0").
+
 The single source is .github/model-picklist.txt. Run from the repo root (CI
 does) or anywhere: paths are resolved from this file's location.
 """
@@ -81,8 +86,29 @@ def main():
             errors.append("run.sh third-party warning lists %r, expected %r" % (got, ids))
 
     for mid in ids:
-        if not re.search(r"^model add %s(?: |$)" % re.escape(mid), runsh, re.M):
+        pattern = re.compile(r"^model add %s(?: |$)" % re.escape(mid), re.M)
+        m = pattern.search(runsh)
+        if not m:
             errors.append("run.sh fallback crushrc does not register %s" % mid)
+            continue
+        line = runsh[m.start():].splitlines()[0]
+        # crush selects a slot by id only (apply_model_slot rewrites the id and
+        # adds no flags), so a registration without --default-max-tokens leaves
+        # the slot with no output limit and breaks session title generation
+        # ("max_tokens must be positive, got: 0").
+        if not re.search(r"--default-max-tokens\s+[1-9][0-9]*", line):
+            errors.append("run.sh registers %s without --default-max-tokens" % mid)
+
+    # Every fixed registration needs the same output limit, including the
+    # local/custom ids that are deliberately NOT in the picklist (the LAN
+    # vision model, and whatever a user points a *_custom field at). The loop
+    # above only walks picklist ids, so local ids used to escape this check.
+    for m in re.finditer(r"^model add (\S+).*$", runsh, re.M):
+        mid = m.group(1)
+        if mid in ids:
+            continue
+        if not re.search(r"--default-max-tokens\s+[1-9][0-9]*", m.group(0)):
+            errors.append("run.sh registers %s without --default-max-tokens" % mid)
 
     if errors:
         for err in errors:

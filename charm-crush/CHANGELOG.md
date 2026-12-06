@@ -7,6 +7,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.113] - 2026-12-06
+
+### Security
+- **An `@` in a query or fragment can no longer reach the start-up log.** URL
+  redaction took the last `@` anywhere in the URL as the user-info separator,
+  so `?to=a@b` printed `b` as the host and `?redirect=x@y` printed `y` - query
+  content (often a token or an address) was logged. An `@` after the first
+  `?`/`#` now hides the whole authority, keeping only the `?<hidden>` marker.
+- **An incomplete one-time import no longer leaves the shared folder as a live
+  import source.** A shadowed or failed migration used to write no marker, so
+  the next start re-read `/homeassistant/.crushdata`; another add-on (which can
+  write that shared folder) could plant an `env` or `crushrc` there between
+  starts and have it sourced or executed as root. The attempt is now recorded
+  as spent, so only a deliberate operator re-run (delete the marker) reads the
+  legacy tree again.
+
+### Fixed
+- **A token URL that returns an error page is no longer used as the MCP
+  token.** The fetch accepted any body - including a `301`/`302` page or an
+  HTML error - as the bearer because the pipeline reported `head`'s status.
+  It now checks curl's exit code and the HTTP status (2xx only), logs one
+  warning with the redacted URL and the failure class, and adds the server
+  without a token. A prefetch failure is marked separately, so it cannot turn
+  into an authoritative empty token either.
+- **A failed Ollama key refresh is reported as a failure.** A fetch error or a
+  response without a key line used to be logged as "using existing persisted
+  ollama key". The log now names the redacted URL, the failure class (curl
+  exit code or missing key line) and whether the persisted key is still in
+  use; the response body is never printed.
+- **`working_directory` no longer accepts the read-only `/ssl` and `/backup`
+  mounts.** Crush creates its database under the start folder, which fails
+  there; the start folder falls back to `/homeassistant`. Reading those mounts
+  from the terminal still works.
+- **A local Ollama URL set with a central config no longer fails silently.**
+  A central `crush_config_url` template receives the URL as
+  `$LOCAL_OLLAMA_URL` but not the add-on's own `ollama-local` provider line.
+  The log now warns when the applied config has no such line, and the docs
+  show the line to add.
+- **A config host that black-holes connections no longer stalls every start.**
+  The central crushrc fetch is now a single attempt bounded by
+  `--connect-timeout 3 --max-time 10`. `--max-time` is per attempt and a
+  timeout is retried, so `--retry 2` kept the boot waiting about 24 s more
+  before the last-good branch kept the existing crushrc anyway.
+- **The one-time data import refuses symlinks, FIFOs and device nodes.** The
+  copy verification only looked at regular files, so `cp -a` could import a
+  symlinked crushrc/env (later read or executed as root) or a FIFO (which
+  blocks start-up) and still write the "migrated" marker. Any such entry now
+  makes the import incomplete: the copy is removed, the attempt is recorded as
+  spent (so a path planted in the shared folder later is never imported), and
+  the log names the entry and how to retry deliberately. A symlink to a
+  directory is detected too (`-L` is tested before `-d`).
+- **A symlink or FIFO already sitting in the persisted folder is removed
+  before it is used.** This covers installs migrated by an older build and a
+  `/config` written by another add-on; plain files and directories are kept.
+- **An `OLLAMA_API_KEY` served with a trailing CR is stored and exported
+  cleanly.** A key endpoint behind a CRLF proxy put the CR into the persisted
+  value, which Go's `net/http` rejects as a header value - and the
+  equality check did not notice, so it was never repaired.
+- **A malformed provider line no longer aborts start-up with no log line.**
+  The `provider_reset` call at start-up runs in a condition context now, so a
+  bad line leaves the crushrc unchanged, logs an explicit error, and the rest
+  of the start-up (ttyd, socat) still runs.
+- **An env file saved with CRLF line endings or a UTF-8 BOM is read
+  correctly.** Both are common when `/config` is edited over Samba or in a
+  Windows editor; the stray bytes used to fail the value grammar and silently
+  drop every line (API keys included).
+- **The real environment now wins over the env file, as documented.** Sourcing
+  every kept line used to overwrite an exported value with the stale file one;
+  a file line whose name is already set is skipped and reported on stderr.
+- **The one-time default-model block no longer fuses onto the env file's last
+  line.** An env file without a final newline had the block's first comment
+  joined to the last `KEY=VALUE`, which the grammar then rejected.
+- **A data migration that would not overwrite a shadowing file no longer
+  reports success.** `cp -n` exits 0 while skipping an existing destination, so
+  the "migrated" notice and marker used to be written even though the old copy
+  was not imported. The copy is now verified and an incomplete start is logged;
+  the one-time import is recorded as spent, and retrying is a deliberate step
+  after the operator reconciles the listed files.
+- **A same-release restart no longer re-downloads the pinned update.** The
+  built-version baseline is rewritten after a successful update, so the next
+  boot's version check sees it as current.
+- **The theme colours actually reach ttyd.** `-t` values are JSON-parsed and
+  the client only merges an Object; the old `background=#...` string was
+  dropped, so the terminal kept ttyd's default palette.
+- **Both fallback model registrations set an output limit.** Without
+  `--default-max-tokens` a selected slot failed session title generation with
+  "max_tokens must be positive, got: 0".
+
+### Changed
+- **The central-config docs list exactly what the template receives.**
+  `LOCAL_OLLAMA_URL`, `MCP_TOKEN_<name>` and the `HA_*` variables are
+  exported; `OLLAMA_API_KEY` is exported only in `third_party` mode. A
+  template that needs the cloud key must resolve it from `/data/options.json`
+  or `$HOME/.config/crush/ollama.env`, as the built-in config does.
+- **The `CRUSH.md` docs no longer say your edits are kept verbatim.** The
+  guarded block between the limit markers is regenerated every start; text
+  outside it is yours and is kept.
+- **The automatic version-bump workflow now re-runs CI after its push.** A
+  commit pushed with the workflow token starts no workflow, so the bump is
+  validated explicitly instead of shipping untested.
+
+## [1.0.112] - 2026-12-05
+
+### Security
+- **A `?` or `#` in a password can no longer reach the start-up log.** URL
+  redaction now removes the `user:password@` part before cutting the query
+  string, so credentials are hidden whatever characters they contain.
+
+### Fixed
+- **A token-gated stdio MCP server now receives its token.** The generated
+  `sh -c` wrapper writes the token to the relay's input as the first line and
+  then relays Crush's requests through it; it used to print the token into
+  Crush's response stream instead, so the gated relay started without its
+  token and the first response frame was corrupted.
+
 ## [1.0.111] - 2026-11-30
 
 ### Security

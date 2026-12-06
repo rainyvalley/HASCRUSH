@@ -87,8 +87,10 @@ picklist_tree() { # an internally consistent fake repo using two models
     printf '    "$TPID"/a|"$TPID"/b|ollama-local/*)\n'
     printf '      echo third-party ;;\n'
     printf '  esac\n'
-    printf 'model add ollama-cloud/a --name "A"\n'
-    printf 'model add ollama-cloud/b --name "B"\n'
+    printf 'model add ollama-cloud/a --default-max-tokens 4096 --name "A"\n'
+    printf 'model add ollama-cloud/b --default-max-tokens 4096 --name "B"\n'
+    # a local id that is not in the picklist: still a literal registration
+    printf 'model add ollama-local/qwen --default-max-tokens 4096 --name "Q"\n'
   } > "$TMP/t/charm-crush/rootfs/run.sh"
 }
 
@@ -110,6 +112,28 @@ picklist_tree() { # an internally consistent fake repo using two models
   [[ "$output" == *"crush_large_model list is"* ]]
 }
 
+@test "check_model_picklist.py requires --default-max-tokens on every registration" {
+  # A slot selected on a registration without an output limit breaks session
+  # title generation ("max_tokens must be positive, got: 0"): apply_model_slot
+  # rewrites only the model id and cannot add the flag.
+  picklist_tree
+  sed -i 's/ --default-max-tokens 4096//' "$TMP/t/charm-crush/rootfs/run.sh"
+  run python3 "$TMP/t/.github/scripts/check_model_picklist.py"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"without --default-max-tokens"* ]]
+}
+
+@test "check_model_picklist.py checks local/custom registrations too" {
+  # The LAN vision model is not in the picklist, but a *_custom field can still
+  # select it, so its registration needs an output limit like any other.
+  picklist_tree
+  sed -i '/ollama-local\/qwen/s/ --default-max-tokens 4096//' \
+    "$TMP/t/charm-crush/rootfs/run.sh"
+  run python3 "$TMP/t/.github/scripts/check_model_picklist.py"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"registers ollama-local/qwen without --default-max-tokens"* ]]
+}
+
 # ── SEC-5: tool hashes are committed, not fetched from the release ────────
 @test "CI verifies downloaded tools against the committed checksums file" {
   c="$ROOT/.github/checksums.txt"
@@ -121,6 +145,36 @@ picklist_tree() { # an internally consistent fake repo using two models
   grep -qF 'sha256sum -c -' "$w"
   # no download of a checksum/sums file from the same release any more
   ! grep -qE 'SHASUMS|SHA256SUMS' "$w"
+
+  # The Dockerfile half of SEC-5: the image build verifies Crush (and ttyd and
+  # the ha CLI) against per-arch hashes committed in the Dockerfile, never a
+  # checksum file fetched from the same release. The ttyd comment mentions
+  # SHA256SUMS, so match the actual asset name and any checksum-file URL.
+  d="$ROOT/charm-crush/Dockerfile"
+  grep -qE '^ARG CRUSH_SHA256_X86_64=[0-9a-f]{64}$' "$d"
+  grep -qE '^ARG CRUSH_SHA256_ARM64=[0-9a-f]{64}$' "$d"
+  grep -qF 'sha256sum -c -' "$d"
+  ! grep -qF 'checksums.txt' "$d"
+  ! grep -qE 'https?://[^"]*(checksums\.txt|SHA256SUMS|SHASUMS)' "$d"
+}
+
+# ── SEC-5: the validate job's own installs are pinned too ─────────────────
+@test "CI pins pyyaml and installs bats from a hash-verified release" {
+  w="$ROOT/.github/workflows/ci.yml"
+  c="$ROOT/.github/checksums.txt"
+  # every pyyaml install names an exact version - no bare package that a
+  # compromised/updated PyPI release could change under the job
+  grep -qE 'pip install .*pyyaml==' "$w"
+  ! grep -qE 'pip install[^#]*[[:space:]]pyyaml([[:space:]]|$)' "$w"
+  # bats is a pinned release tarball checked against checksums.txt, like
+  # hadolint/actionlint, instead of whatever version apt happens to carry
+  grep -qE 'BATS_VERSION=[0-9]+\.[0-9]+\.[0-9]+' "$w"
+  grep -qF 'bats-core/archive/refs/tags/v${BATS_VERSION}.tar.gz' "$w"
+  grep -qF 'awk -v f="$WANT"' "$w"
+  grep -qF 'sha256sum -c -' "$w"
+  grep -qE '^[0-9a-f]{64}  bats-core-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz$' "$c"
+  # and the pinned install is what runs the suite
+  grep -qE '^[[:space:]]+bats tests/$' "$w"
 }
 
 # ── SEC-8: the gate is exercised end to end in the build job ──────────────

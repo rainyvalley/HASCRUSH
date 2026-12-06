@@ -4,15 +4,16 @@
 Pins live in two files and are checked into git so a build never depends on a
 moving "latest":
 
-  charm-crush/Dockerfile  Crush (release tag), ttyd (release tag + the two
-                          binary sha256 sums) and the Home Assistant CLI
-                          (release tag + the two asset digests).
+  charm-crush/Dockerfile  Crush (release tag + the two tarball sha256 sums),
+                          ttyd (release tag + the two binary sha256 sums) and
+                          the Home Assistant CLI (release tag + the two asset
+                          digests).
   charm-crush/build.yaml  The Home Assistant Alpine base images, bumped only
                           when BOTH architectures publish the same new
                           major.minor tag.
 
-The ttyd and ha binaries are verified at build time; this script only moves the
-pinned values, and prints one "name old -> new" line per change. Nothing newer
+The Crush, ttyd and ha binaries are verified at build time; this script only
+moves the pinned values, and prints one "name old -> new" line per change. Nothing newer
 means no output and no writes. Uses only the standard library; GITHUB_TOKEN (or
 GH_TOKEN) is used for the API when present.
 """
@@ -76,13 +77,30 @@ def main():
     build = open(BUILD_YAML, encoding="utf-8").read()
     changes = []
 
-    # ── Crush: the release tag; the tarball checksum is verified at build ──
+    # ── Crush: release tag + both tarball sha256 sums (upstream checksums) ──
+    # The sums are committed to the Dockerfile so the image build never trusts
+    # a checksum fetched from the same mutable release it is verifying.
     rel = latest("charmbracelet/crush")
     tag = (rel.get("tag_name") or "").lstrip("v")
+    sums_asset = next((a for a in rel.get("assets", [])
+                       if a["name"] == "checksums.txt"), None)
     m = re.search(r"^ARG CRUSH_VERSION=(\S+)$", docker, re.M)
-    if m and tag and is_newer(tag, m.group(1)):
-        docker = docker[:m.start(1)] + tag + docker[m.end(1):]
-        changes.append("crush %s -> %s" % (m.group(1), tag))
+    if tag and sums_asset and m and is_newer(tag, m.group(1)):
+        text = fetch(sums_asset["browser_download_url"])
+        sums_by_name = {}
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                sums_by_name[parts[1].lstrip("*")] = parts[0]
+        want = {"CRUSH_SHA256_X86_64": "crush_%s_Linux_x86_64.tar.gz" % tag,
+                "CRUSH_SHA256_ARM64": "crush_%s_Linux_arm64.tar.gz" % tag}
+        if all(sums_by_name.get(asset) for asset in want.values()):
+            docker = docker[:m.start(1)] + tag + docker[m.end(1):]
+            for arg, asset in want.items():
+                am = re.search(r"^ARG %s=(\S+)$" % arg, docker, re.M)
+                if am:
+                    docker = docker[:am.start(1)] + sums_by_name[asset] + docker[am.end(1):]
+            changes.append("crush %s -> %s" % (m.group(1), tag))
 
     # ── ttyd: release tag + both binary sha256 sums (upstream SHA256SUMS) ──
     rel = latest("tsl0922/ttyd")

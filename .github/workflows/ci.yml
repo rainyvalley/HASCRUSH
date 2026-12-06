@@ -36,7 +36,9 @@ jobs:
 
       - name: Validate YAML (config, build, translations)
         run: |
-          pip install --quiet pyyaml
+          # SEC-5: an exact version, so an unpinned release cannot change the
+          # parser under the job that holds the workflow token.
+          pip install --quiet 'pyyaml==6.0.4'
           python3 - <<'EOF'
           import yaml
           for f in ('charm-crush/config.yaml', 'charm-crush/build.yaml', 'charm-crush/translations/en.yaml'):
@@ -66,7 +68,19 @@ jobs:
 
       - name: bats unit tests (lib.sh helpers)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq bats
+          # SEC-5: the runner image decides what apt's "bats" is, so install a
+          # pinned release and verify it against the committed hash instead,
+          # the same way hadolint/actionlint are handled.
+          BATS_VERSION=1.11.1
+          WANT="bats-core-${BATS_VERSION}.tar.gz"
+          curl -fsSL --retry 5 -o "/tmp/${WANT}" \
+            "https://github.com/bats-core/bats-core/archive/refs/tags/v${BATS_VERSION}.tar.gz"
+          EXPECTED=$(awk -v f="$WANT" '$2 == f {print $1; exit}' .github/checksums.txt)
+          [ -n "$EXPECTED" ] || { echo "no checksum entry for ${WANT} in .github/checksums.txt"; exit 1; }
+          echo "${EXPECTED}  /tmp/${WANT}" | sha256sum -c - || exit 1
+          tar -xzf "/tmp/${WANT}" -C /tmp
+          sudo bash "/tmp/bats-core-${BATS_VERSION}/install.sh" /usr/local
+          bats --version
           bats tests/
 
       - name: hadolint (Dockerfile)
@@ -144,7 +158,7 @@ jobs:
 
       - name: Docs and model-picklist consistency
         run: |
-          pip install --quiet pyyaml
+          pip install --quiet 'pyyaml==6.0.4'
           # README.md is generated from charm-crush/DOCS.md (REUSE-5/BUG-8):
           # fail when the copy is stale instead of keeping two hand-edited
           # 305-line documents.
@@ -176,7 +190,7 @@ jobs:
           # the base image is build.yaml's truth, not this workflow's; a YAML
           # parser (not a sed range) and a hard failure when the arch entry is
           # missing, rather than silently building a different image (REUSE-4)
-          pip install --quiet pyyaml
+          pip install --quiet 'pyyaml==6.0.4'
           python3 .github/scripts/build_from.py charm-crush/build.yaml "$arch" >> "$GITHUB_OUTPUT"
 
       - name: Build (${{ matrix.arch }})

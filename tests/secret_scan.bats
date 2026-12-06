@@ -15,6 +15,36 @@ detects() { printf '%s\n' "$1" > "$TMP/f"; run bash "$SCAN" --file "$TMP/f"; [ "
 # also reads) never contains a matching private literal.
 private_addr() { printf '%s.%s.%s.%s' "$1" "$2" "$3" "$4"; }
 
+@test "fails closed when git lists no tracked files" {
+  # A broken index/dubious ownership used to leave the array empty and the
+  # script reported "no secrets" after scanning nothing.
+  mkdir -p "$TMP/bin" "$TMP/repo"
+  cat > "$TMP/bin/git" <<'EOF'
+#!/bin/sh
+case "$1" in
+  rev-parse) pwd; exit 0 ;;
+  ls-files) exit 1 ;;
+esac
+exit 1
+EOF
+  chmod +x "$TMP/bin/git"
+  cd "$TMP/repo"
+  PATH="$TMP/bin:$PATH"
+  run bash "$SCAN"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"no tracked files"* ]]
+  [[ "$output" != *"no secrets"* ]]
+}
+
+@test "fails closed when grep cannot read its input" {
+  # a directory passed to --file makes grep exit 2; the script must not fall
+  # through to the success line
+  run bash "$SCAN" --file "$TMP"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"grep failed"* ]]
+  [[ "$output" != *"no secrets"* ]]
+}
+
 @test "the tracked tree is clean" {
   cd "$ROOT"
   run bash "$SCAN"

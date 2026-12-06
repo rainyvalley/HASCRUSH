@@ -20,9 +20,11 @@ configuration:
   local_ollama_url:
     name: LAN Ollama URL
     description: >-
-      Base URL of your local Ollama (OpenAI-compatible /v1). Adds the
-      ollama-local provider; its models reach the in-terminal picker through
-      discovery. Leave empty to keep the add-on cloud-only.
+      Base URL of your local Ollama (OpenAI-compatible /v1). The built-in
+      config adds the ollama-local provider; a central crush_config_url
+      template only receives $LOCAL_OLLAMA_URL and must add the provider
+      line itself. Models reach the in-terminal picker through discovery.
+      Leave empty to keep the add-on cloud-only.
   crush_large_model:
     name: Default (Daily) Model
     description: >-
@@ -184,7 +186,9 @@ configuration:
   working_directory:
     name: Working Directory
     description: >-
-      Where crush starts. Use /homeassistant for direct access to HA config files.
+      Where crush starts. Use /homeassistant for direct access to HA config
+      files. Must be under /homeassistant, /config, /share or /media; the
+      read-only /ssl and /backup mounts cannot hold crush's database.
   session_persistence:
     name: Session Persistence
     description: >-

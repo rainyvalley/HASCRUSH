@@ -13,7 +13,10 @@ teardown() { teardown_tmp; }
   ! grep -q -- '--args' "$crushrc"
   grep -qxF 'model large glm' "$crushrc"
   grep -qF 'provider add ollama-cloud' "$crushrc"
-  [[ "$output" == *"removed orphaned mcp flag fragment"* ]]
+  [[ "$output" == *"removed an orphaned mcp flag fragment (content redacted)"* ]]
+  # the fragment can carry an inlined credential: it must not reach the log
+  [[ "$output" != *"socat"* ]]
+  [[ "$output" != *"192.0.2.1"* ]]
 }
 
 @test "mcp_sanitize joins an editor-wrapped token inside an open mcp add chain" {

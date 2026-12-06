@@ -35,7 +35,7 @@ RUN="$ROOT/rootfs/run.sh"
 }
 
 @test "ttyd client lets Option+drag force selection on macOS" {
-  mapfile -t a < <(ttyd_args 14 'background=#000' bash)
+  mapfile -t a < <(ttyd_args 14 '{"background":"#000000"}' bash)
   [[ " ${a[*]} " == *" macOptionClickForcesSelection=true "* ]]
 }
 
@@ -71,6 +71,18 @@ RUN="$ROOT/rootfs/run.sh"
   grep -q "Object.defineProperty(ev, 'keyCode'" "$BAR"
   grep -q "dispatchKey('Tab', 'Tab', 9, sticky.shift);" "$BAR"
   grep -q "dispatchKey(b.key, b.code, b.keyCode);" "$BAR"
+}
+
+@test "the OSC 52 toast timer is tracked and cleared so it cannot delete a newer toast" {
+  # An unstored setTimeout let the FIRST copy prompt's timer delete the toast
+  # of a SECOND prompt issued inside the 20 s window.
+  grep -qF "var clipToastTimer = null;" "$BAR"
+  grep -qF "if (clipToastTimer) { clearTimeout(clipToastTimer); clipToastTimer = null; }" "$BAR"
+  grep -qF "x.onclick = function () { dropToast(); };" "$BAR"
+  # the timer handle is stored and its callback clears the slot again
+  grep -qF "clipToastTimer = setTimeout(function () { clipToastTimer = null; removeEl('hassbar-toast'); }, 20000);" "$BAR"
+  # ...and no bare timer remains that could outlive its own toast
+  ! grep -qF "setTimeout(function () { removeEl('hassbar-toast'); }, 20000)" "$BAR"
 }
 
 @test "touchbar_inject NOBAR flag adds bar:0 and the default prelude is unchanged" {

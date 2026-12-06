@@ -10,3 +10,6 @@
 # format: <sha256>  <asset filename>
 56de6d5e5ec427e17b74fa48d51271c7fc0d61244bf5c90e828aab8362d55010  hadolint-Linux-x86_64
 023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  actionlint_1.7.7_linux_amd64.tar.gz
+# bats-core ships no binary release asset, so this is its tagged source
+# archive (github.com/bats-core/bats-core/archive/refs/tags/v<ver>.tar.gz).
+5c57ed9616b78f7fd8c553b9bae3c7c9870119edd727ec17dbd1185c599f79d9  bats-core-1.11.1.tar.gz

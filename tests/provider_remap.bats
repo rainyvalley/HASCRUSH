@@ -136,6 +136,29 @@ RC
   [[ "$output" == *"failed verification"* ]]
 }
 
+@test "a malformed provider line under set -e does not abort the caller's start" {
+  # run.sh calls provider_reset at top level under `set -e`. A bare call used
+  # to die on the awk exit with no log line; called in a condition context it
+  # must return 1 (rc untouched, staging file removed) and let start-up go on.
+  # the id must be present, or reset correctly short-circuits as a no-op
+  printf 'provider add openai-compat-3p --type openai-compat --base-url "https://proxy.example.com/v1\n' > "$crushrc"
+  before="$(cat "$crushrc")"
+  run env CRUSHRC="$crushrc" LIBFILE="$LIB" bash -c \
+    'set -e; crushrc=$CRUSHRC; . "$LIBFILE"; if ! provider_reset openai-compat-3p; then echo HANDLED; fi; echo STILL-RUNNING'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *HANDLED* ]]
+  [[ "$output" == *STILL-RUNNING* ]]
+  [ "$(cat "$crushrc")" = "$before" ]
+  # no stray "$crushrc.tmp.$$" staging file left behind
+  [ -z "$(find "$TMP" -maxdepth 1 -name 'crushrc.tmp.*' -print)" ]
+  # The production call site must also stay in a condition context: the case
+  # above supplies its own `if !`, so it would still pass with run.sh reverted
+  # to a bare `provider_reset "$TPID"` - which is the bug being guarded.
+  R="$(dirname "$LIB")/run.sh"
+  grep -qF 'if ! provider_reset "$TPID"; then' "$R"
+  ! grep -qE '^[[:space:]]*provider_reset[[:space:]]' "$R"
+}
+
 @test "remap refuses when the rc has no ollama-cloud provider line" {
   printf 'provider add ollama-local --type ollama --base-url "http://192.0.2.10:11434"\n' > "$crushrc"
   run provider_remap openai-compat-3p "https://api.example.com/v1"

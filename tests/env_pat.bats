@@ -62,3 +62,67 @@ KEY=v'
   [[ "$(cat "$TMP/kept")" == 'KEY=v' ]]
   [ -z "$BAD" ]
 }
+
+# ── env_file_clean (the filter run.sh actually sources) ──────────────────
+@test "env_file_clean accepts a CRLF file (Windows/Samba edit) and strips the CR" {
+  # README sends users to /config over Samba or a file editor; those save CRLF.
+  # The CR is not part of the value grammar and used to reject every line.
+  {
+    printf 'OLLAMA_API_KEY=sk-dummy\r\n'
+    printf 'CRUSH_CONFIG_URL=https://example.invalid/rc\r\n'
+  } > "$TMP/raw"
+  BAD=$(env_file_clean "$TMP/raw" "$TMP/clean")
+  [ -z "$BAD" ]
+  grep -qx 'OLLAMA_API_KEY=sk-dummy' "$TMP/clean"
+  grep -qx 'CRUSH_CONFIG_URL=https://example.invalid/rc' "$TMP/clean"
+  ! grep -q $'\r' "$TMP/clean"
+}
+
+@test "env_file_clean strips a UTF-8 BOM from the first line" {
+  { printf '\357\273\277'; printf 'OLLAMA_API_KEY=sk-dummy\n'; } > "$TMP/raw"
+  BAD=$(env_file_clean "$TMP/raw" "$TMP/clean")
+  [ -z "$BAD" ]
+  [ "$(cat "$TMP/clean")" = 'OLLAMA_API_KEY=sk-dummy' ]
+}
+
+@test "a name already set in the real environment is not overridden by the env file" {
+  # Precedence contract (README/AGENTS): real environment > env file. Sourcing
+  # every kept line used to replace an exported value with the stale file one.
+  unset CRUSH_CONFIG_URL
+  export OLLAMA_API_KEY=real-env-key
+  printf 'OLLAMA_API_KEY=file-key\nCRUSH_CONFIG_URL=https://example.invalid/rc\n' > "$TMP/raw"
+  BAD=$(env_file_clean "$TMP/raw" "$TMP/clean" 2>/dev/null)
+  [ -z "$BAD" ]
+  ! grep -q '^OLLAMA_API_KEY=' "$TMP/clean"
+  grep -qx 'CRUSH_CONFIG_URL=https://example.invalid/rc' "$TMP/clean"
+  [ "$OLLAMA_API_KEY" = real-env-key ]
+}
+
+@test "env_ensure_newline lets an appended block keep the last existing variable" {
+  # run.sh appends the one-time default-model block to the user's env file. A
+  # file written without a final newline used to fuse the first comment onto
+  # the last KEY=VALUE line, which env_file_clean then rejects (permanent loss).
+  unset OLLAMA_API_KEY CRUSH_CONFIG_URL CRUSH_LARGE_MODEL
+  printf 'OLLAMA_API_KEY=real-key\nCRUSH_CONFIG_URL=https://example.invalid/rc' > "$TMP/raw"
+  env_ensure_newline "$TMP/raw"
+  printf '# appended\nCRUSH_LARGE_MODEL=ollama-cloud/x\n' >> "$TMP/raw"
+  BAD=$(env_file_clean "$TMP/raw" "$TMP/clean")
+  [ -z "$BAD" ]
+  grep -qx 'CRUSH_CONFIG_URL=https://example.invalid/rc' "$TMP/clean"
+  grep -qx 'CRUSH_LARGE_MODEL=ollama-cloud/x' "$TMP/clean"
+  # The production append block must call the helper before its first comment;
+  # the simulation above would still pass with the call missing from run.sh.
+  R="$(dirname "$LIB")/run.sh"
+  n=$(grep -n 'env_ensure_newline "\$ENV_FILE"' "$R" | head -1 | cut -d: -f1)
+  c=$(grep -n 'One-time default-model override written by the 1.0.53 update' "$R" | head -1 | cut -d: -f1)
+  [ -n "$n" ] && [ -n "$c" ] && [ "$n" -lt "$c" ]
+}
+
+@test "env_ensure_newline is a no-op for an empty file or one already ending in a newline" {
+  : > "$TMP/empty"
+  env_ensure_newline "$TMP/empty"
+  [ ! -s "$TMP/empty" ]
+  printf 'A=1\n' > "$TMP/lf"
+  env_ensure_newline "$TMP/lf"
+  [ "$(wc -c < "$TMP/lf")" -eq 4 ]
+}

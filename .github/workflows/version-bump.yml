@@ -12,6 +12,7 @@ on:
     paths:
       - 'charm-crush/rootfs/**'
       - 'charm-crush/Dockerfile'
+      - 'charm-crush/apparmor.txt'
       - 'charm-crush/build.yaml'
       - 'charm-crush/translations/**'
       - 'charm-crush/config.yaml'
@@ -20,6 +21,9 @@ on:
 # The only job that writes to the repository. Everything else stays read-only.
 permissions:
   contents: write
+  # The bump commit is pushed with the workflow token, which does NOT start
+  # workflows, so ci.yml is dispatched explicitly after the push.
+  actions: write
 
 concurrency:
   group: version-${{ github.ref }}
@@ -62,3 +66,5 @@ jobs:
           git add charm-crush/config.yaml charm-crush/CHANGELOG.md
           git commit -m "Bump HASSCrush to $new"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF_NAME}"
+          # Token pushes create no workflow runs, so validate this one by hand.
+          gh workflow run ci.yml --ref "$GITHUB_REF_NAME"

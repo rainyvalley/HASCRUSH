@@ -89,36 +89,32 @@ RUN set -eux; \
     fi
 
 # Install Crush. Pinned to a fixed release (supply-chain; bumped by
-# update-pins.yml, hand-bumped 2026-11-07 to 0.100.0): the
+# update-pins.yml; the CRUSH_VERSION ARG below is the single version source): the
 # version no longer auto-resolves to "latest" — updates are explicit ARG
 # bump commits (the auto_update_crush add-on option remains the runtime path
-# for newer versions). The tarball is verified against the release's own
-# checksums.txt before extraction; a failed/corrupted download FAILS the
-# build instead of silently falling back to a different version.
+# for newer versions). The tarball is verified against a per-arch sha256
+# committed HERE (the ttyd/ha-CLI pattern): hashing it against a sum fetched
+# from the SAME mutable release would verify nothing. A failed/corrupted
+# download FAILS the build instead of silently falling back to another version.
 # Asset naming: crush_<ver>_Linux_<arch>.tar.gz with the binary at
 # crush_<ver>_Linux_<arch>/crush inside. The .apk files are alpine packages
 # (arch names x86_64/aarch64) — an alternative install path.
 ARG CRUSH_VERSION=0.104.0
+ARG CRUSH_SHA256_X86_64=e18659eaa503183c8e9bb30931c493d0384dd28a0b18c644e38313507bc2a405
+ARG CRUSH_SHA256_ARM64=f89ae37cb2dd525692c324f8c6010ff19e1fd11eddf9a0228677e0270b5cdbc0
 RUN set -eux; \
     case "${BUILD_ARCH}" in \
-        amd64) CRUSH_ARCH="x86_64" ;; \
-        aarch64) CRUSH_ARCH="arm64" ;; \
+        amd64) CRUSH_ARCH="x86_64"; CRUSH_SHA256="${CRUSH_SHA256_X86_64}" ;; \
+        aarch64) CRUSH_ARCH="arm64"; CRUSH_SHA256="${CRUSH_SHA256_ARM64}" ;; \
         *) echo "[FATAL] no crush binary published for ${BUILD_ARCH}"; exit 1 ;; \
     esac; \
     curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
         "https://github.com/charmbracelet/crush/releases/download/v${CRUSH_VERSION}/crush_${CRUSH_VERSION}_Linux_${CRUSH_ARCH}.tar.gz" \
         -o /tmp/crush.tar.gz; \
-    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
-        "https://github.com/charmbracelet/crush/releases/download/v${CRUSH_VERSION}/checksums.txt" \
-        -o /tmp/crush.sum; \
-    EXPECTED="$(awk -v f="crush_${CRUSH_VERSION}_Linux_${CRUSH_ARCH}.tar.gz" '$2 == f {print $1}' /tmp/crush.sum | head -n 1)"; \
-    # NB: exact-second-field match — a plain substring grep would also match the
-    # sig line (crush_..._tar.gz.sig) and feed sha256sum two hashes at once.
-    [ -n "$EXPECTED" ] || { echo "[FATAL] no checksum entry for the pinned tarball in checksums.txt"; exit 1; }; \
-    echo "$EXPECTED  /tmp/crush.tar.gz" | sha256sum -c -; \
+    echo "${CRUSH_SHA256}  /tmp/crush.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/crush.tar.gz -C /tmp; \
     mv "/tmp/crush_${CRUSH_VERSION}_Linux_${CRUSH_ARCH}/crush" /usr/local/bin/crush; \
-    chmod +x /usr/local/bin/crush; rm -rf /tmp/crush.tar.gz /tmp/crush.sum /tmp/crush_*_Linux_*; \
+    chmod +x /usr/local/bin/crush; rm -rf /tmp/crush.tar.gz /tmp/crush_*_Linux_*; \
     crush --version < /dev/null | tee /etc/crush-version
 
 # Home Assistant CLI (ha command) - pinned, retried and checksum-verified.
@@ -162,7 +158,12 @@ WORKDIR /homeassistant
 # the Supervisor ingress address (see lib.sh), so the probe goes straight to
 # ttyd on loopback (with the X-Hass-Source header ttyd requires, else 407) and
 # also checks that the gate process is alive.
-HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+# --start-period must cover the whole pre-ttyd boot path: the central config
+# fetch (10 s), key fetch (10 s), all MCP token fetches (10 s together),
+# persist migration and an optional auto-update download. A 10 s window
+# burned all three retries while that work was still running, so the probe
+# failed even though startup was healthy.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
     CMD curl -sf -H 'X-Hass-Source: core.ingress' http://127.0.0.1:7682/ >/dev/null && pgrep -f '^socat TCP4-LISTEN:7681' >/dev/null || exit 1
 
 CMD ["/usr/local/bin/run.sh"]

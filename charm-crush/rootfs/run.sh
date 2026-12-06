@@ -107,6 +107,15 @@ fi
 PERSIST_DIR=/config/crushdata
 OLD_PERSIST_DIR=/homeassistant/.crushdata
 persist_migrate "$OLD_PERSIST_DIR" "$PERSIST_DIR" "$PERSIST_DIR/.migrated-from-homeassistant" || true
+# Defense in depth (persist_reject_specials in rootfs/lib.sh): an install whose
+# marker predates the symlink/FIFO check can still hold one of these at a path
+# exec'd or sourced as root. Remove them BEFORE mkdir, so a symlinked `config`
+# cannot redirect the mkdir below.
+persist_reject_specials "$PERSIST_DIR/config" "$PERSIST_DIR/config/crush" \
+  "$PERSIST_DIR/data" "$PERSIST_DIR/env" \
+  "$PERSIST_DIR/config/crush/crushrc" \
+  "$PERSIST_DIR/config/crush/ollama.env" "$PERSIST_DIR/CRUSH.md" \
+  "$PERSIST_DIR/tmux.conf"
 mkdir -p "$PERSIST_DIR/config/crush" "$PERSIST_DIR/data" /root/.config /root/.local/share
 chmod 700 "$PERSIST_DIR" 2>/dev/null || true
 
@@ -208,9 +217,10 @@ ln -sfn "$PERSIST_DIR/data" /root/.local/share/crush
 # ── CRUSH.md: standing instructions for the agent ──────────────────────
 # Crush ingests this file from its working directory on every start, so it is
 # the agent's default guardrail: what is pre-wired (ask for no keys) and which
-# denials are expected. Written ONCE; user edits persist (delete the file to
-# get a fresh default). Pre-1.0.12 installs lack the limits block - inject it
-# between the markers without touching their edits.
+# denials are expected. The FILE is written once (delete it to get a fresh
+# default); the limits block between the markers is refreshed on every start,
+# so user edits belong OUTSIDE it (that text is kept). Pre-1.0.12 installs
+# lack the block - inject it.
 CRUSH_MD="$PERSIST_DIR/CRUSH.md"
 LIMITS_START='<!-- hasscrush-limits-start -->'
 LIMITS_END='<!-- hasscrush-limits-end -->'
@@ -235,6 +245,13 @@ Safe alternatives: `ha` CLI for Core-only commands (pre-authed: `ha core logs`,
 `ha core stats`), REST with `$HA_TOKEN` (`${HA_URL}/api/states/...`,
 `${HA_URL}/api/services/...`), and plain files under the mapped paths.
 <!-- hasscrush-limits-end -->'
+# persist_reject_specials deliberately keeps DIRECTORIES, so a directory at
+# this path used to make `cat >` fail with "Is a directory" and abort every
+# start under set -e. Move it aside (keeping its contents) and continue.
+if [ -d "$CRUSH_MD" ]; then
+  echo "[addon][WARN] $CRUSH_MD is a directory - moving it to $CRUSH_MD.dir.$$ and writing the default instructions" >&2
+  mv "$CRUSH_MD" "$CRUSH_MD.dir.$$" || { echo "[addon][ERROR] cannot move $CRUSH_MD aside - fix that path and restart" >&2; exit 1; }
+fi
 if [ ! -f "$CRUSH_MD" ]; then
 cat > "$CRUSH_MD" <<EOF
 # Crush - Home Assistant Add-on
@@ -314,7 +331,12 @@ if [ -n "$CONFIG_URL" ]; then
   fi
 fi
 if [ "$CONFIG_FETCH" = 1 ]; then
-  if curl -fsSL "${CURL_GUARD[@]}" --retry 2 --retry-delay 2 --max-time 10 --max-filesize 1048576 "$CONFIG_URL" -o /tmp/crushrc.new 2>/dev/null \
+  # ONE attempt with a hard bound. curl's --max-time is per attempt and exit
+  # 28 (timeout) is in the retried set, so --retry 2 made a blackholing config
+  # host stall every boot for 3 x 10 s + 2 x 2 s before the last-good branch
+  # below kept the existing crushrc anyway - and that branch is exactly what a
+  # failure lands in, so retrying buys only delay (socat/ttyd start after this).
+  if curl -fsSL "${CURL_GUARD[@]}" --connect-timeout 3 --max-time 10 --max-filesize 1048576 "$CONFIG_URL" -o /tmp/crushrc.new 2>/dev/null \
      && [ "$(wc -c < /tmp/crushrc.new)" -le 1048576 ]; then
     if ! sha256_matches /tmp/crushrc.new "$CONFIG_SHA"; then
       echo "[addon][WARN] central crushrc HASH MISMATCH: pinned ${CONFIG_SHA,,}, downloaded $(file_sha256 /tmp/crushrc.new) - fetched file REFUSED, keeping the last good config" >&2
@@ -335,6 +357,11 @@ if [ "$CONFIG_FETCH" = 1 ]; then
 fi
 rm -f /tmp/crushrc.new "$crushrc.new"
 if [ "$CRUSHRC_FETCHED" != 1 ]; then
+  # Same directory-at-the-target guard as CRUSH.md above.
+  if [ -d "$crushrc" ]; then
+    echo "[addon][WARN] $crushrc is a directory - moving it to $crushrc.dir.$$ and writing the built-in fallback" >&2
+    mv "$crushrc" "$crushrc.dir.$$" || { echo "[addon][ERROR] cannot move $crushrc aside - fix that path and restart" >&2; exit 1; }
+  fi
   if [ ! -f "$crushrc" ]; then
     cat > "$crushrc" <<'RCEOF'
 # Built-in fallback crushrc (add-on). Set crush_config_url to manage centrally.
@@ -372,13 +399,13 @@ model add ollama-cloud/glm-5.3 --name "GLM 5.3" --context-window 1000000 --defau
 # picklist entry (see .github/model-picklist.txt): registered so an options
 # selection resolves even with discovery off; catalog metadata comes from
 # --discover-models when enabled.
-model add ollama-cloud/kimi-k3 --name "Kimi K3"
+model add ollama-cloud/kimi-k3 --default-max-tokens 131072 --name "Kimi K3"
 
 # Local vision (LAN Ollama) + cloud vision fallback
 if [ -n "$LOCAL_OLLAMA_URL" ]; then
-model add ollama-local/qwen3-vl:4b-instruct --context-window 8192 --supports-images true --name "Qwen3 VL 4B (local vision)"
+model add ollama-local/qwen3-vl:4b-instruct --context-window 8192 --default-max-tokens 4096 --supports-images true --name "Qwen3 VL 4B (local vision)"
 fi
-model add ollama-cloud/gemma4:31b --context-window 128000 --supports-images true --name "Gemma 4 31B (cloud vision)"
+model add ollama-cloud/gemma4:31b --context-window 128000 --default-max-tokens 128000 --supports-images true --name "Gemma 4 31B (cloud vision)"
 
 option notifications auto
 
@@ -386,8 +413,8 @@ RCEOF
     echo "[addon] built-in fallback crushrc written (set crush_config_url to manage centrally)"
   else
     # migrate old fallback rcs written before the ':?'-no-assign fix
-    if grep -q '^: "${OLLAMA_API_KEY:?' "$crushrc" 2>/dev/null; then
-      sed -i '/^: "${OLLAMA_API_KEY:?/d' "$crushrc"
+    # (legacy_crushrc_migrate, lib.sh - the bats suite calls the same function)
+    if legacy_crushrc_migrate "$crushrc"; then
       echo "[addon] migrated existing crushrc (key assignment bug fixed)"
     fi
     echo "[addon] keeping the existing crushrc (no central config applied)"
@@ -397,6 +424,12 @@ fi
 # world-readable persisted rc (readable by non-root in the container only,
 # but keep it owner-only: the rc resolves/exports the API key).
 chmod 600 "$crushrc" 2>/dev/null || true
+# LOCAL_OLLAMA_URL is exported for every crushrc, but only the BUILT-IN config
+# adds the provider line. A central template (or a retained pre-1.0.51 rc)
+# without it leaves local_ollama_url looking inert with no log line, so say so.
+if [ -n "$LOCAL_OLLAMA_URL" ] && ! crushrc_has_ollama_local "$crushrc"; then
+  echo '[addon][WARN] local_ollama_url is set but the applied crushrc does not register an ollama-local provider - only the built-in config adds it; add provider add ollama-local --type ollama --base-url "$LOCAL_OLLAMA_URL" --discover-models true to the config' >&2
+fi
 
 # ── config-version check (fires on EVERY start/restart) ────────────────
 # The central crushrc template carries a `# config-version: N` stamp and the
@@ -426,8 +459,13 @@ TPID=openai-compat-3p
 TP_ACTIVE=0
 # undo a previous start's remap first (provider_reset in rootfs/lib.sh): the
 # persisted rc must never keep pointing at a third-party host this start did
-# not configure
-provider_reset "$TPID"
+# not configure. Called in a condition context: under `set -e` a bare call
+# aborted the whole start with no log line when the provider line was
+# malformed. In a condition context errexit is off inside the function, so its
+# own cleanup and `return 1` run and we log the failure instead of dying.
+if ! provider_reset "$TPID"; then
+  echo "[addon][ERROR] the provider line in $crushrc could not be reset safely - $crushrc was left unchanged; fix that line and restart" >&2
+fi
 if [ "$PROVIDER" = "third_party" ]; then
   TP_URL="${THIRD_PARTY_BASE_URL:-${_oopts[5]:-}}"
   TP_KEY="${THIRD_PARTY_API_KEY:-${_oopts[6]:-}}"
@@ -511,30 +549,69 @@ if [ -n "$DISTI_TOKEN" ]; then
   DISTI_LOC=()
 fi
 touch "$keyfile"; chmod 600 "$keyfile"
+# ollama_key_fetch URL OUT: download the key endpoint into OUT and classify the
+# result. 0 = curl succeeded AND OUT carries an OLLAMA_API_KEY= line; 1 = curl
+# itself failed (KEY_FETCH_RC holds its exit code); 2 = the body has no key
+# line (a 3xx body when redirects are not followed, a proxy error page, an
+# empty file). Any nonzero return keeps the persisted key and is logged by the
+# caller - the old single `curl && grep` condition reported every failure as
+# "using existing persisted ollama key", so a broken refresh was invisible.
+ollama_key_fetch() {
+  KEY_FETCH_RC=0
+  curl -fsS "${DISTI_LOC[@]}" "${CURL_GUARD[@]}" --max-time 10 \
+    --max-filesize 65536 "${DISTI_CURL[@]}" "$1" -o "$2" 2>/dev/null \
+    || KEY_FETCH_RC=$?
+  [ "$KEY_FETCH_RC" -eq 0 ] || return 1
+  if ! grep -q '^OLLAMA_API_KEY=' "$2"; then
+    return 2
+  fi
+  return 0
+}
 if [ -n "$OPT_KEY" ]; then
   # addon option wins; rewrite the key file DELIBERATELY (not sed: keys may
   # contain '/', '#' or other sed-specials which would corrupt s/// expressions)
-  { grep -v '^OLLAMA_API_KEY=' "$keyfile" || true; printf 'OLLAMA_API_KEY=%s\n' "$OPT_KEY"; } > "$keyfile.tmp"
+  { grep -v '^OLLAMA_API_KEY=' "$keyfile" || true; printf 'OLLAMA_API_KEY=%s\n' "${OPT_KEY//$'\r'/}"; } > "$keyfile.tmp"
   mv "$keyfile.tmp" "$keyfile"
   chmod 600 "$keyfile"
   echo "[addon][INFO] ollama API key set (env/env-file/option)"
-elif [ -n "$KEY_URL" ] && curl_guard "$KEY_URL" && curl -fsS "${DISTI_LOC[@]}" "${CURL_GUARD[@]}" --max-time 10 --max-filesize 65536 "${DISTI_CURL[@]}" "$KEY_URL" -o /tmp/key.new 2>/dev/null \
-     && grep -q '^OLLAMA_API_KEY=' /tmp/key.new; then
-  # pin the fetched file owner-only the moment it exists: between the curl
-  # above and the rm below, /tmp/key.new carries the key in the clear
-  chmod 600 /tmp/key.new 2>/dev/null || true
-  CENTRAL=$(grep -m1 '^OLLAMA_API_KEY=' /tmp/key.new)
-  LOCAL=$(grep -m1 -s '^OLLAMA_API_KEY=' "$keyfile" || true)
-  if [ "$CENTRAL" != "$LOCAL" ]; then
-    { grep -v '^OLLAMA_API_KEY=' "$keyfile" 2>/dev/null || true; echo "$CENTRAL"; } > "$keyfile.tmp"
-    # chmod BEFORE the mv: mv replaces the persisted file, and there must be
-    # no window where the refreshed key sits world-readable at the destination
-    chmod 600 "$keyfile.tmp" 2>/dev/null || true
-    mv "$keyfile.tmp" "$keyfile"
-    chmod 600 "$keyfile"   # mv REPLACES the file - re-pin owner-only (pre-1.0.27 installs could end up 644 here)
-    echo "[addon][INFO] ollama API key refreshed from $(redact_url "$KEY_URL")"
+elif [ -n "$KEY_URL" ]; then
+  curl_guard "$KEY_URL"
+  _key_rc=0
+  ollama_key_fetch "$KEY_URL" /tmp/key.new || _key_rc=$?
+  if [ "$_key_rc" -eq 0 ]; then
+    # pin the fetched file owner-only the moment it exists: between the fetch
+    # above and the rm below, /tmp/key.new carries the key in the clear
+    chmod 600 /tmp/key.new 2>/dev/null || true
+    # keyfile_value (rootfs/lib.sh) drops a trailing CR: a key endpoint behind
+    # a CRLF proxy would otherwise persist and re-export a value ending in CR,
+    # and Go's net/http refuses a header value containing CR. LOCAL is read raw
+    # on purpose: an already-persisted CR then differs from CENTRAL and the
+    # rewrite below heals it.
+    CENTRAL=$(keyfile_value /tmp/key.new)
+    LOCAL=$(grep -m1 -s '^OLLAMA_API_KEY=' "$keyfile" || true)
+    if [ "$CENTRAL" != "$LOCAL" ]; then
+      { grep -v '^OLLAMA_API_KEY=' "$keyfile" 2>/dev/null || true; echo "$CENTRAL"; } > "$keyfile.tmp"
+      # chmod BEFORE the mv: mv replaces the persisted file, and there must be
+      # no window where the refreshed key sits world-readable at the destination
+      chmod 600 "$keyfile.tmp" 2>/dev/null || true
+      mv "$keyfile.tmp" "$keyfile"
+      chmod 600 "$keyfile"   # mv REPLACES the file - re-pin owner-only (pre-1.0.27 installs could end up 644 here)
+      echo "[addon][INFO] ollama API key refreshed from $(redact_url "$KEY_URL")"
+    fi
+    rm -f /tmp/key.new   # the fetched key never lingers in /tmp
+  else
+    # Distinguish a failed fetch from a healthy "nothing changed": name the
+    # (redacted) URL, the failure class and whether a key is still in use.
+    # The response body is never printed - it may itself carry a secret.
+    case "$_key_rc" in
+      1) _key_why="curl failed (exit $KEY_FETCH_RC)" ;;
+      *) _key_why="response has no OLLAMA_API_KEY= line" ;;
+    esac
+    if [ -s "$keyfile" ]; then _key_kept="keeping the existing persisted key"
+    else _key_kept="no persisted key is available"; fi
+    echo "[addon][WARN] ollama key fetch from $(redact_url "$KEY_URL") failed ($_key_why) - $_key_kept" >&2
+    rm -f /tmp/key.new
   fi
-  rm -f /tmp/key.new   # the fetched key never lingers in /tmp
 else
   rm -f /tmp/key.new   # cover fetch attempts that failed mid-download too
   [ -s "$keyfile" ] && echo "[addon][INFO] using existing persisted ollama key" \
@@ -553,28 +630,58 @@ fi
 # Fetch one token_url to stdout, size-capped (--max-filesize plus the head -c
 # trim: a token is tens of bytes; this bounds both the download and what
 # reaches the env/export). DISTI_LOC/DISTI_CURL come from the key block above;
-# with a disti credential set, redirects are not followed here.
+# with a disti credential set, redirects are not followed here, so a 301/302
+# body must NOT be accepted as the token. The status code is checked explicitly
+# (2xx only) and a failure returns nonzero with one WARN naming the redacted
+# URL and the class - the old pipeline took head's exit status, so a moved or
+# misconfigured endpoint silently fed an HTML error page in as the bearer.
 mcp_token_download() {
-  curl -fsS "${DISTI_LOC[@]}" "${CURL_GUARD[@]}" --max-time 10 --max-filesize 65536 "${DISTI_CURL[@]}" "$1" 2>/dev/null | tr -d '[:space:]' | head -c 4096
+  local tmp code rc=0
+  tmp=$(mktemp /tmp/mcp-tok.XXXXXX 2>/dev/null) || {
+    echo "[addon][WARN] mcp_servers: token fetch from $(redact_url "$1") failed (could not create a temp file) - no token" >&2
+    return 1
+  }
+  code=$(curl -fsS "${DISTI_LOC[@]}" "${CURL_GUARD[@]}" --max-time 10 \
+    --max-filesize 65536 "${DISTI_CURL[@]}" -w '%{http_code}' -o "$tmp" "$1" 2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "[addon][WARN] mcp_servers: token fetch from $(redact_url "$1") failed (curl exit $rc) - no token" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  case "$code" in
+    2??) ;;
+    *)
+      echo "[addon][WARN] mcp_servers: token fetch from $(redact_url "$1") failed (HTTP $code) - no token" >&2
+      rm -f "$tmp"
+      return 1
+      ;;
+  esac
+  tr -d '[:space:]' < "$tmp" | head -c 4096
+  rm -f "$tmp"
 }
 # Resolve one mcp_servers entry's token: $1 = server name, $2 = inline "token"
 # value, $3 = "token_url" to fetch, $4 = optional prefetched value file
 # (EFF-4: token_url fetches run in parallel up front; an EXISTING file is the
 # authoritative result - even an empty one, meaning "fetch yielded nothing" -
-# so a slow/failed prefetch is never retried serially). Result in MCP_TOK
-# ("" = none resolved). plain http carries the bearer in the clear AND the
-# disti serves these files behind an X-Disti-Token header check; allowed (LAN
-# convention) but always logged. Same for http and stdio entries.
+# so a slow/failed prefetch is never retried serially). A prefetch that FAILED
+# leaves "$4.fail" next to the (unused, empty) result file: that is a distinct
+# sentinel, so an error is reported as no token instead of being handed to the
+# MCP server as an authoritative empty bearer. Result in MCP_TOK ("" = none
+# resolved). plain http carries the bearer in the clear AND the disti serves
+# these files behind an X-Disti-Token header check; allowed (LAN convention)
+# but always logged. Same for http and stdio entries.
 mcp_token_fetch() {
   MCP_TOK="$2"
   if [ -z "$MCP_TOK" ] && [ -n "$3" ]; then
     if safe_url "$3"; then
       warn_plain_http "mcp_servers '$1': token_url uses plain http - the token travels unencrypted" "$3"
-      if [ -n "${4:-}" ] && [ -e "$4" ]; then
+      if [ -n "${4:-}" ] && [ -e "$4.fail" ]; then
+        MCP_TOK=""
+      elif [ -n "${4:-}" ] && [ -e "$4" ]; then
         MCP_TOK=$(head -c 4096 "$4" 2>/dev/null | tr -d '[:space:]')
       else
         curl_guard "$3"
-        MCP_TOK=$(mcp_token_download "$3")
+        MCP_TOK=$(mcp_token_download "$3") || MCP_TOK=""
       fi
     else
       echo "[addon][WARN] mcp_servers '$1': token_url failed charset validation - not fetched" >&2
@@ -619,7 +726,10 @@ fi
 # total, not per URL) into 0600 files under a 0700 mktemp dir. mcp_token_fetch
 # reads the file for its URL when one exists - an EMPTY file is the fetch's
 # result ("yielded nothing"), never a reason to retry serially - and falls
-# back to an inline fetch only if the prefetch could not run at all.
+# back to an inline fetch only if the prefetch could not run at all. A FAILED
+# fetch additionally leaves a "$file.fail" sentinel (mcp_token_download logs
+# the WARN once), so an HTTP error or non-2xx body is not mistaken for an
+# authoritative empty token.
 MCP_PREFETCH_DIR=""
 declare -A MCP_PREFETCH_FILE=()
 if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
@@ -634,7 +744,9 @@ if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
       _pf_n=$((_pf_n + 1))
       MCP_PREFETCH_FILE["$_pf_url"]="$MCP_PREFETCH_DIR/$_pf_n"
       curl_guard "$_pf_url"
-      ( mcp_token_download "$_pf_url" > "${MCP_PREFETCH_FILE[$_pf_url]}" ) &
+      ( if ! mcp_token_download "$_pf_url" > "${MCP_PREFETCH_FILE[$_pf_url]}"; then
+          : > "${MCP_PREFETCH_FILE[$_pf_url]}.fail"
+        fi ) &
       _pf_pids+=($!)
     done < <(printf '%s\n' "$MCP_JSON" | jq -r '.[] | select(type == "object") | .token_url // empty' 2>/dev/null || true)
     if [ "${#_pf_pids[@]}" -gt 0 ]; then
@@ -647,14 +759,16 @@ if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
   _mcp_idx=0
   mcp_token_claims_reset
   while IFS= read -r MCP_ENTRY; do
-    MCP_COUNT=$((MCP_COUNT + 1))
     _mcp_idx=$((_mcp_idx + 1))
     # One jq spawn per entry for every field: mcp_parse_entry (lib.sh, unit-
     # tested) fills _mf - name url command token token_url timeout argsok
     # args... - with embedded NULs dropped. The strips below match the old
     # per-field `tr -d` sets exactly.
     mcp_parse_entry "$MCP_ENTRY"
-    MCP_NAME=${_mf[0]//[$'\r\n ']/}
+    # Strip CR/LF only. A space must survive to the name-charset check below,
+    # so a pasted "my server" is skipped with a warning instead of silently
+    # becoming "myserver" and passing validation.
+    MCP_NAME=${_mf[0]//[$'\r\n']/}
     MCP_URL=${_mf[1]//[$'\r\n']/}
     MCP_CMD=${_mf[2]//[$'\r\n']/}
     if [ -z "$MCP_NAME" ]; then
@@ -762,9 +876,11 @@ if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
         export "${MCP_TOKVAR}=${MCP_TOK}"
         # single-quoted rc token around the sh -c body keeps the variable
         # UNEXPANDED in the stored rc (resolved when crush launches the
-        # server). The printf "%s\n" newline inside is written as literal
-        # \n here and becomes a real newline inside the inner sh.
-        MCP_RC="mcp add $MCP_NAME --type stdio --command sh --args -c --args '{ printf \"%s\\n\" \"\$${MCP_TOKVAR}\"; $MCP_GATE; }'"
+        # server). mcp_stdio_gate_body (lib.sh) builds `{ token; cat; } |
+        # <gate>` so the token lands on the relay's stdin first and crush's
+        # requests are relayed - printing it to our stdout instead injected
+        # it into crush's response stream (and starved the gated relay).
+        MCP_RC="mcp add $MCP_NAME --type stdio --command sh --args -c --args '$(mcp_stdio_gate_body "$MCP_TOKVAR" "$MCP_GATE")'"
       else
         MCP_RC="mcp add $MCP_NAME --type stdio --command \"$MCP_CMD\"$MCP_ARGS_LINE"
         # no token resolves: still wire the server (a bare relay is the
@@ -776,6 +892,9 @@ if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
       mcp_remove "$MCP_NAME"
       printf '%s\n' "$MCP_RC" >> "$crushrc"
     fi
+    # Counted only here, at the end of the body: every `continue` above is a
+    # skipped entry, so MCP_COUNT is the number actually applied.
+    MCP_COUNT=$((MCP_COUNT + 1))
   done < <(echo "$MCP_JSON" | jq -c '.[]')
   echo "[addon] mcp_servers: $MCP_COUNT server(s) applied from options"
   # belt-and-braces: the merge runs AFTER the pre-merge sanitize, so any
@@ -843,6 +962,12 @@ if [ "$TP_ACTIVE" = 1 ]; then
   for _s in "$LARGE_MODEL" "$SMALL_MODEL" "$DEEP_MODEL"; do
     case "$_s" in
       "$TPID"/deepseek-v4.1-flash:1017|"$TPID"/deepseek-v4.1-flash|"$TPID"/glm-5.3-flash|"$TPID"/glm-5.3|"$TPID"/kimi-k3|"$TPID"/gemma4:31b|ollama-local/*)
+        # ollama-local is registered independently of the provider mode
+        # whenever local_ollama_url is set, so a local slot only names a model
+        # the service lacks when that URL is unset.
+        case "$_s" in
+          ollama-local/*) [ -z "$LOCAL_OLLAMA_URL" ] || continue ;;
+        esac
         echo "[addon][WARN] provider=third_party but a model slot is still '$_s', which your service almost certainly does not have - set crush_large_model_custom / crush_small_model_custom / crush_deep_model_custom to $TPID/<model id>" ;;
     esac
   done
@@ -879,6 +1004,11 @@ if [ "$TP_ACTIVE" != 1 ] && [ ! -e "$MODEL_DEFAULT_MARKER" ]; then
   if [ -n "$_md_new" ]; then
     # private file: it also carries secrets from the user's own env lines
     ( umask 077; {
+        # The user's file may not end in a newline (printf-generated, restored
+        # from a backup); without this the first comment below fuses onto the
+        # last KEY=VALUE line, the value grammar rejects it and that setting is
+        # lost on every later boot.
+        env_ensure_newline "$ENV_FILE"
         printf '# One-time default-model override written by the 1.0.53 update.\n'
         printf '# CRUSH_* defaults outrank the Configuration tab; edit or remove\n'
         printf '# these lines to choose a different model.\n'
@@ -914,9 +1044,12 @@ if [ -n "$EFFORT" ]; then
 fi
 [ -n "$LARGE_MODEL$SMALL_MODEL$DEEP_MODEL$EFFORT" ] && echo "[addon] model defaults applied from options/env"
 
-# NOTE for crushrc users: the crushrc is BASH - it resolves OLLAMA_API_KEY and
-# MCP_TOKEN_<name> from the environment (exported above), so the fetched central
-# template keeps working without the addon knowing its internals.
+# NOTE for crushrc users: the crushrc is BASH and may read the vars this script
+# exports: LOCAL_OLLAMA_URL, MCP_TOKEN_<name>, HA_URL/HA_TOKEN/SUPERVISOR_TOKEN,
+# and - only with provider=third_party - OLLAMA_API_KEY. Otherwise
+# OLLAMA_API_KEY is NOT exported: a central template must resolve the cloud key
+# itself (/data/options.json, then $HOME/.config/crush/ollama.env), as the
+# built-in fallback below does.
 
 # ── crush sanity + version banner ──────────────────────────────────────
 BUILT_VERSION=$(cat /etc/crush-version 2>/dev/null || echo unknown)
@@ -954,8 +1087,12 @@ if [ "$AUTO_UPDATE" = "true" ]; then
     ARCH=$(uname -m); case "$ARCH" in x86_64) A=x86_64;; aarch64) A=arm64;; *) A=;; esac
     UPD="crush_${NEW_VER}_Linux_${A}.tar.gz"
     UNPACK="/tmp/crush.unpack.$$"
+    # --max-time bounds the WHOLE transfer, so 30 s failed the update on any
+    # slower link on every boot. Bound the connect instead and let a large but
+    # progressing download finish; the size cap and the pinned sha256 still
+    # bound what is accepted.
     if [ -n "$A" ] && command -v sha256sum >/dev/null 2>&1 \
-       && curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 3 --max-time 30 --max-filesize 104857600 "https://github.com/charmbracelet/crush/releases/download/v${NEW_VER}/${UPD}" -o /tmp/crush.upd 2>/dev/null; then
+       && curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 --max-time 600 --max-filesize 104857600 "https://github.com/charmbracelet/crush/releases/download/v${NEW_VER}/${UPD}" -o /tmp/crush.upd 2>/dev/null; then
       if ! sha256_matches /tmp/crush.upd "$UPD_SHA"; then
         echo "[addon][WARN] crush update $NEW_VER HASH MISMATCH: pinned ${UPD_SHA,,}, downloaded $(file_sha256 /tmp/crush.upd) - REFUSED, keeping the built-in crush"
         rm -f /tmp/crush.upd
@@ -969,6 +1106,11 @@ if [ "$AUTO_UPDATE" = "true" ]; then
            && chmod 755 /usr/local/bin/crush.new \
            && mv -f /usr/local/bin/crush.new /usr/local/bin/crush \
            && crush --version < /dev/null >/dev/null 2>&1; then
+          # Advance the baseline: /etc/crush-version is the only input of the
+          # next boot's version_gt check, so without this every restart of the
+          # same container re-downloads and reinstalls the identical release.
+          printf '%s\n' "$NEW_VER" > /etc/crush-version 2>/dev/null || true
+          BUILT_NUM=$NEW_VER
           echo "[addon] crush updated to $NEW_VER (sha256 matches the pin)"
         else
           echo "[addon][WARN] updated crush fails to run (or no backup could be made) - restoring the built binary from the local backup"
@@ -1001,11 +1143,15 @@ FONT_SIZE="${_topts[0]}"
 case "$FONT_SIZE" in
   ""|*[!0-9]*) FONT_SIZE=14 ;;
 esac
-THEME="${_topts[1]}"
-SESSION_PERSIST="${_topts[2]}"
-TOUCHBAR="${_topts[4]}"
-TOUCHBAR_OFFSET="${_topts[5]}"
-TOUCHBAR_DEBUG="${_topts[6]}"
+# Shell defaults mirror the jq expression above: if /data/options.json is
+# missing or unparsable the array is empty and every element is unset, which
+# used to select the light theme, a non-persistent shell and no touch bar -
+# none of them the documented defaults.
+THEME="${_topts[1]:-dark}"
+SESSION_PERSIST="${_topts[2]:-true}"
+TOUCHBAR="${_topts[4]:-true}"
+TOUCHBAR_OFFSET="${_topts[5]:-0}"
+TOUCHBAR_DEBUG="${_topts[6]:-false}"
 # osc52_autocopy (default off): may a program in the terminal write the browser
 # clipboard without a click? Off = it gets a notice with a Copy button.
 _tb_auto=
@@ -1013,27 +1159,34 @@ _tb_auto=
 # terminal_mouse=false -> tmux `mouse off` (read by .tmux.conf), so a plain drag
 # selects text in the browser; anything but an explicit false keeps mouse on.
 if [ "${_topts[7]}" = "false" ]; then export HASSCRUSH_MOUSE=off; else export HASSCRUSH_MOUSE=on; fi
+# ttyd JSON-parses every -t value and the client only merges an Object into
+# its terminal options, so the palette MUST be a JSON object. The old
+# `background=#...,foreground=#...` text became a string there and was
+# dropped, leaving ttyd's default palette whatever terminal_theme said.
 if [ "$THEME" = "dark" ]; then
-  COLORS='background=#1e1e2e,foreground=#cdd6f4,cursor=#f5e0dc'
+  COLORS='{"background":"#1e1e2e","foreground":"#cdd6f4","cursor":"#f5e0dc"}'
 else
-  COLORS='background=#eff1f5,foreground=#4c4f69,cursor=#dc8a78'
+  COLORS='{"background":"#eff1f5","foreground":"#4c4f69","cursor":"#dc8a78"}'
 fi
 if [ "$SESSION_PERSIST" = "true" ]; then
   SHELL_CMD='tmux new-session -A -s crush'
 else
   SHELL_CMD='bash --login'
 fi
-WORKDIR="${_topts[3]}"
-# Restrict the agent's cwd to the add-on's mapped roots (same list as DOCS.md).
-# Prefix-match alone can be bypassed with traversal (/homeassistant/../root),
-# so cd first, then verify the RESOLVED path (pwd -P) against the roots and
-# fall back if it lands outside — crush runs as root in this container, so an
-# unchecked cwd would expose the whole filesystem to the agent.
+WORKDIR="${_topts[3]:-/homeassistant}"
+# Restrict the agent's cwd to the add-on's WRITABLE mapped roots (same list as
+# DOCS.md). Prefix-match alone can be bypassed with traversal
+# (/homeassistant/../root), so cd first, then verify the RESOLVED path (pwd -P)
+# against the roots and fall back if it lands outside — crush runs as root in
+# this container, so an unchecked cwd would expose the whole filesystem to the
+# agent. /ssl and /backup are mounted read-only: crush must create
+# .crush/crush.db under its cwd on first run, which fails there ("unable to
+# open database file"), so they are readable but not valid working directories.
 if cd "$WORKDIR" 2>/dev/null; then
   case "$(pwd -P)" in
-    /homeassistant|/homeassistant/*|/config|/config/*|/share|/share/*|/media|/media/*|/ssl|/ssl/*|/backup|/backup/*) ;;
+    /homeassistant|/homeassistant/*|/config|/config/*|/share|/share/*|/media|/media/*) ;;
     *)
-      echo "[addon][WARN] working_directory '$WORKDIR' resolves outside the mapped roots (/homeassistant /config /share /media /ssl /backup) - using /homeassistant"
+      echo "[addon][WARN] working_directory '$WORKDIR' resolves outside the mapped roots (/homeassistant /config /share /media) - using /homeassistant"
       cd /homeassistant
       ;;
   esac

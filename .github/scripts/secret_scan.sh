@@ -45,6 +45,23 @@ if [ "${1:-}" = "--file" ]; then
 else
   cd "$(git rev-parse --show-toplevel 2>/dev/null)" || { echo 'not in a git repository' >&2; exit 2; }
   mapfile -d '' -t files < <(git ls-files -z)
+  # FAIL CLOSED: a git failure (dubious ownership, broken index) or an empty
+  # index used to leave the array empty, and `grep` with no file arguments
+  # reads stdin, so the script reported "no secrets" without scanning.
+  if [ "${#files[@]}" -eq 0 ]; then
+    echo '::error::secret scan: git ls-files returned no tracked files (scan cannot run)' >&2
+    exit 2
+  fi
+fi
+hits=$(mktemp) || { echo '::error::secret scan: cannot create a temp file' >&2; exit 2; }
+grep -InE -e "$PAT" "${files[@]}" > "$hits"
+grep_rc=$?
+# 0 = matches, 1 = no matches; anything higher (2) means grep could not read
+# its input, and reporting "no secrets" then would be a false pass.
+if [ "$grep_rc" -gt 1 ]; then
+  echo "::error::secret scan: grep failed (exit $grep_rc) - refusing to report success" >&2
+  rm -f "$hits"
+  exit 2
 fi
 while IFS= read -r hit; do
   rest=$(printf '%s\n' "$hit" | sed -E "s/${ALLOW}/\\1/g")
@@ -52,7 +69,8 @@ while IFS= read -r hit; do
     printf '%s\n' "$hit"
     fail=1
   fi
-done < <(grep -InE -e "$PAT" "${files[@]}" || true)
+done < "$hits"
+rm -f "$hits"
 
 if [ "$fail" -ne 0 ]; then
   echo '::error::Secret- or private-address-looking strings found (listed above)'

@@ -103,25 +103,44 @@ env_report_name() {
 }
 
 # env_file_clean SRC DST: write the lines of SRC that match ENV_PAT AND set an
-# allowed name to DST (this is what run.sh sources). Every other content line
-# (blank lines and #-comments are ignored) is described on stdout, one line
-# each, with the value never shown: `NAME=<masked>`, or for a line with no `=`
-# only its length (a bare pasted key must not reach the log). A name that is
-# not a conventional uppercase variable name is masked too (env_report_name).
+# allowed name AND are not already set in the real environment to DST (this is
+# what run.sh sources). Every other content line (blank lines and #-comments
+# are ignored) is described on stdout, one line each, with the value never
+# shown: `NAME=<masked>`, or for a line with no `=` only its length (a bare
+# pasted key must not reach the log). A name that is not a conventional
+# uppercase variable name is masked too (env_report_name). A line shadowed by
+# the real environment is skipped with a masked note on stderr instead: it is
+# not malformed, it just loses to the precedence contract.
 env_file_clean() {
-  local line trimmed name
+  local line trimmed name cr bom first=1
+  cr=$(printf '\r')
+  bom=$(printf '\357\273\277')
   : > "$2"
   while IFS= read -r line || [ -n "$line" ]; do
+    # A file edited over Samba or in a Windows editor saves CRLF; some editors
+    # also prefix the first line with a UTF-8 BOM. Neither belongs to the
+    # value grammar, and leaving them in rejected every line of the file.
+    if [ "$first" = 1 ]; then
+      line=${line#"$bom"}
+      first=0
+    fi
+    line=${line%"$cr"}
     trimmed=${line#"${line%%[![:space:]]*}"}
     case "$trimmed" in ""|"#"*) continue ;; esac
     if [[ $line =~ $ENV_PAT ]]; then
       name=$trimmed
       if [[ $trimmed =~ ^export[[:space:]]+(.*)$ ]]; then name=${BASH_REMATCH[1]}; fi
       name=${name%%=*}
-      if env_name_ok "$name"; then
-        printf '%s\n' "$line" >> "$2"
-      else
+      if ! env_name_ok "$name"; then
         env_report_name "$name" " (name not allowed)"
+      elif [[ -v $name ]]; then
+        # Precedence contract: the real environment wins over this file. The
+        # file only supplies DEFAULTS, so an exported OLLAMA_API_KEY/
+        # CRUSH_*_MODEL (docker run -e / HA env) must not be replaced by a
+        # stale line here. Reported masked, on stderr: it is not a bad line.
+        { env_report_name "$name" " (real environment sets it; env-file line ignored)"; } >&2
+      else
+        printf '%s\n' "$line" >> "$2"
       fi
     elif [[ $trimmed == *=* ]]; then
       env_report_name "${trimmed%%=*}"
@@ -131,21 +150,49 @@ env_file_clean() {
   done < "$1"
 }
 
+# env_ensure_newline FILE: make FILE end with a newline when it is non-empty
+# and its last byte is not one. run.sh appends a generated block to the
+# operator's env file; without this the first appended comment would be glued
+# onto the last existing line (a file written by printf or restored from a
+# backup often has no final newline), the grammar below rejects the fused
+# line, and that setting is silently lost for good.
+env_ensure_newline() {
+  [ -s "$1" ] || return 0
+  [ -n "$(tail -c 1 "$1")" ] || return 0
+  printf '\n' >> "$1"
+}
+
 # ── log-safe URLs ────────────────────────────────────────────────────────
 # redact_url URL: scheme://host[:port]/path with any user:password@ part and
 # any ?query or #fragment removed (those carry credentials). Log this, never
 # the raw value.
 redact_url() {
-  local u=$1 q="" scheme rest host path
+  local u=$1 q="" scheme rest host path pre
   case "$u" in *\?*|*\#*) q='?<hidden>' ;; esac
-  u=${u%%\?*}; u=${u%%#*}
   scheme=${u%%://*}; rest=${u#*://}
+  # An '@' after the first '?' or '#' belongs to the query/fragment (a nested
+  # credential URL such as ?url=https://user:pw@host, a signed query, an
+  # email), NOT to userinfo. Taking it as the userinfo boundary would print
+  # the text after it - i.e. query content - in the "host" position of the log
+  # line. Drop the whole authority then, keeping the marker.
+  pre=${rest%%\?*}
+  pre=${pre%%#*}
+  if [ "${#pre}" -lt "${#rest}" ]; then
+    case ${rest#"$pre"} in
+      *@*) printf '%s://<hidden>%s' "$scheme" "$q"; return 0 ;;
+    esac
+  fi
   # The userinfo ends at the LAST '@' in the URL, not at the first '/': a
   # password may itself contain an unencoded '/', and cutting at the first
   # slash (the old `${rest%%/*}`) printed both the truncated password and the
-  # rest of the userinfo into the boot log. Strip through that '@', then take
-  # the host:port up to the first '/' after it.
+  # rest of the userinfo into the boot log. Strip through that '@' BEFORE
+  # truncating the query/fragment: a password may also contain '?' or '#',
+  # and truncating first left `user:pa` in the "host" position - the password
+  # prefix went to the log. An '@' later in the path now shortens the printed
+  # host, which is safe for a log line and never leaks the userinfo.
   rest=${rest##*@}
+  rest=${rest%%\?*}
+  rest=${rest%%#*}
   case "$rest" in
     */*) host=${rest%%/*}; path=/${rest#*/} ;;
     *)   host=$rest; path="" ;;
@@ -172,6 +219,17 @@ mcp_arg_fragment() {
   [ -n "$1" ] || return 1
   safe_text "$1" || return 1
   printf ' --args "%s"' "$1"
+}
+
+# mcp_stdio_gate_body TOKVAR GATE: print the `sh -c` body for a token-gated
+# stdio entry. The body writes the token as the FIRST line of the pipe that
+# becomes the relay's stdin, then forwards Crush's own requests through `cat`;
+# the gate command (an `exec ...` line) is the right-hand side of the pipe, so
+# its stdin is that token+request stream and its stdout is the stream Crush
+# reads. Printing the token to our own stdout instead (the old body) put it in
+# Crush's JSON-RPC response stream and the relay started without its token.
+mcp_stdio_gate_body() {
+  printf '{ printf "%%s\\n" "$%s"; cat; } | %s' "$1" "$2"
 }
 
 # ── CRUSH.md guardrail injection ─────────────────────────────────────────
@@ -247,6 +305,26 @@ inject_limits() {
     return 1
   fi
   echo "[addon] hard-limits guardrails injected into $CRUSH_MD"
+}
+
+# legacy_crushrc_migrate FILE: drop the old no-assign key line
+# (`: "${OLLAMA_API_KEY:?...}"`) that a pre-1.0.20 fallback crushrc wrote.
+# Sourcing that line aborts a non-interactive shell, so an upgraded install
+# would never start crush from the persisted rc. Returns 0 when a line was
+# removed, 1 when FILE had nothing to migrate. run.sh calls this; the bats
+# suite exercises the same function (never a replica).
+legacy_crushrc_migrate() {
+  grep -q '^: "${OLLAMA_API_KEY:?' "$1" 2>/dev/null || return 1
+  sed -i '/^: "${OLLAMA_API_KEY:?/d' "$1"
+}
+
+# crushrc_has_ollama_local FILE: true when FILE registers the ollama-local
+# provider. The add-on's built-in config adds the line only when
+# local_ollama_url is set; a central template must carry it itself, and a
+# pre-1.0.51 persisted rc does not. run.sh warns when the option is set but
+# the applied rc has no such line (the option would otherwise look inert).
+crushrc_has_ollama_local() {
+  [ -f "$1" ] && grep -qE '^[[:space:]]*provider add[[:space:]]+ollama-local([[:space:]]|$)' "$1"
 }
 
 # ── crushrc surgery (mcp_remove / mcp_sanitize) ──────────────────────────
@@ -327,7 +405,9 @@ _mcp_rewrite() {
           if [ "$open" = 1 ]; then
             printf '%s\n' "$line" >> "$tmp"
           else
-            echo "[addon][INFO] removed orphaned mcp flag fragment: $line"
+            # log the fact only: an orphaned fragment can be an inlined
+            # credential, and add-on logs are readable in the UI
+            echo "[addon][INFO] removed an orphaned mcp flag fragment (content redacted)"
           fi ;;
         *)
           if [ "$open" = 1 ] && [ "$prev_bs" = 1 ]; then
@@ -655,11 +735,14 @@ tp_model_id() {
 # like ollama-cloud/glm-5.3 (the option default) never matched its own
 # registration, so the line was appended again on EVERY start, and the late
 # metadata-less re-registration followed the rc's full one. Indented lines
-# (template `if` blocks) count as registered too.
+# (template `if` blocks) count as registered too. The appended registration
+# carries --default-max-tokens for the same reason every built-in one does:
+# a slot selected by id gets no flags from apply_model_slot, and no output
+# limit breaks session title generation ("max_tokens must be positive, got: 0").
 register_deep_model() {
   _deep_esc=$(printf '%s' "$1" | sed 's/[.[\\*+^$()|?{]/\\&/g')
   grep -qE "^[[:space:]]*model add (.*/)?$_deep_esc( |$)" "$crushrc" 2>/dev/null || \
-    printf '\nmodel add %s --can-reason true --reasoning-effort max\n' "$1" >> "$crushrc"
+    printf '\nmodel add %s --default-max-tokens 131072 --can-reason true --reasoning-effort max\n' "$1" >> "$crushrc"
 }
 
 # ── ttyd / ingress gate ──────────────────────────────────────────────────
@@ -682,8 +765,10 @@ ingress_gate_args() {
 }
 
 # Prints the ttyd argv (one word per line) up to and including the shell
-# command. $1 font size, $2 colour theme string, rest = shell command words.
-# Listens on loopback only; --auth-header stays as defense in depth.
+# command. $1 font size, $2 JSON theme object (ttyd parses -t values as JSON;
+# a non-object value is dropped by the client's option merge), rest = shell
+# command words. Listens on loopback only; --auth-header stays as defense in
+# depth.
 ttyd_args() {
   _ta_font=$1 _ta_colors=$2
   shift 2
@@ -790,8 +875,14 @@ apply_reasoning_effort() {
     low|high|max) ;;
     *) echo "[addon][WARN] apply_reasoning_effort: unsupported effort '$effort' - slot $slot left unchanged" >&2; return 1 ;;
   esac
-  lineno=$(grep -nE "^model ${slot} " "$crushrc" | head -1 | cut -d: -f1)
-  [ -n "$lineno" ] || return 0
+  # Accept an indented `model SLOT` line too: a central template may wrap it
+  # in an `if` block. Warn when there is none instead of silently reporting
+  # success (run.sh logs "model defaults applied" right after this).
+  lineno=$(grep -nE "^[[:space:]]*model ${slot} " "$crushrc" | head -1 | cut -d: -f1)
+  if [ -z "$lineno" ]; then
+    echo "[addon][WARN] apply_reasoning_effort: no 'model $slot' line in $crushrc - reasoning effort not applied" >&2
+    return 0
+  fi
   APPLY_LINE="$lineno" APPLY_EFFORT="$effort" awk '
     # index of an unquoted # comment (at line start or after whitespace), 0 if none
     function comment_at(s,   i, n, ch, q) {
@@ -896,14 +987,18 @@ version_gt() {
 # ── one-time move of the persisted data ──────────────────────────────────
 # persist_migrate OLD NEW MARKER: copies OLD into NEW without overwriting
 # anything already in NEW, leaves OLD in place, and writes MARKER so it never
-# runs twice. Prints what it did (one line per step) for the add-on log.
+# runs twice. Prints what it did (one line per step) for the add-on log. If a
+# file in NEW shadows a different file in OLD the copy is INCOMPLETE: it logs
+# the shadows, writes MARKER (spending the one-time import so a path planted in
+# the shared OLD afterwards is never imported) and returns 1 so the start is
+# flagged. Retrying needs the operator to delete MARKER deliberately.
 # MARKER is written on the FIRST start even when OLD does not exist yet:
 # OLD lives under the shared /homeassistant mount, which any add-on with
 # homeassistant_config:rw can write. Without a marker, a directory planted
 # AFTER first boot would be imported into the private, root-only config on a
 # later start (its `env` is sourced and its `crushrc` executed as root).
 persist_migrate() {
-  local old=$1 new=$2 marker=$3
+  local old=$1 new=$2 marker=$3 bad
   [ -e "$marker" ] && return 0
   if [ ! -d "$old" ]; then
     mkdir -p "$new" || { echo "[addon][ERROR] cannot create $new - the legacy import cannot be disabled"; return 1; }
@@ -915,6 +1010,57 @@ persist_migrate() {
   fi
   mkdir -p "$new" || { echo "[addon][ERROR] cannot create $new - old data in $old not migrated"; return 1; }
   if cp -a -n "$old"/. "$new"/ 2>/dev/null; then
+    # `cp -n` exits 0 even when it SKIPPED a destination file that already
+    # exists, so its exit status alone cannot mean "everything was copied".
+    # The next boot writes add-on defaults into $new (after run.sh's `|| true`),
+    # and a later retry would then skip those same names and still exit 0 -
+    # marking the move complete while the real crushrc/env/session data was
+    # never imported (and telling the operator to delete the only full copy).
+    # Verify every regular file really is present, byte for byte, first.
+    bad=$(
+      # cp -a also copies symlinks, FIFOs, sockets and device nodes, while
+      # find -type f below ignores them. A legacy tree holding a symlinked
+      # crushrc/env (or a FIFO) would therefore be declared migrated while
+      # run.sh later read/executed the link as root or blocked forever on the
+      # FIFO. Remove the copy cp just made (never a directory, never a regular
+      # file that already existed) and report the entry: the import is
+      # incomplete, the attempt is recorded as spent, and only a deliberate
+      # operator re-run (delete the marker) reads the legacy tree again.
+      find "$old" ! -type f ! -type d -print0 | while IFS= read -r -d '' f; do
+        rel=${f#"$old"/}
+        # -L must come FIRST: a symlink to an EXISTING directory makes
+        # `[ -d "$new/$rel" ]` true (it follows the link), which used to keep
+        # the copied symlink and made every retry report it again.
+        if [ -L "$new/$rel" ]; then
+          rm -rf "$new/$rel" 2>/dev/null || true
+        elif [ -d "$new/$rel" ]; then
+          :
+        elif [ -e "$new/$rel" ] && [ ! -f "$new/$rel" ]; then
+          rm -rf "$new/$rel" 2>/dev/null || true
+        fi
+        printf '%s (not a regular file)\n' "$rel"
+      done
+      find "$old" -type f -print0 | while IFS= read -r -d '' f; do
+        rel=${f#"$old"/}
+        if [ ! -f "$new/$rel" ] || ! cmp -s "$f" "$new/$rel"; then
+          printf '%s\n' "$rel"
+        fi
+      done
+    )
+    if [ -n "$bad" ]; then
+      echo "[addon][ERROR] copy from $old to $new is INCOMPLETE - these entries already exist in $new with different content, or are not regular files, and were NOT imported:" >&2
+      printf '%s\n' "$bad" | sed 's/^/    /' >&2
+      # Close the shared tree as an import source NOW. $old lives under
+      # /homeassistant, which other add-ons can write: a retry would re-read it
+      # and import (then source/execute as root) anything planted there after
+      # this start. Writing MARKER spends the one-time import, so only a
+      # deliberate operator re-run (delete the marker) can read $old again.
+      if ! date -u +%Y-%m-%dT%H:%M:%SZ > "$marker"; then
+        echo "[addon][ERROR] cannot write $marker - a later-created $old could still be imported on the next start" >&2
+      fi
+      echo "[addon][ERROR] the move will NOT be retried automatically and nothing in $old was deleted. To finish the import, remove the listed '(not a regular file)' entries from $old (every retry copies them again), move the conflicting entries in $new aside, then delete $marker and restart." >&2
+      return 1
+    fi
     date -u +%Y-%m-%dT%H:%M:%SZ > "$marker"
     echo "[addon][NOTICE] data migrated: copied $old to $new (nothing in $new was overwritten)"
     echo "[addon][NOTICE] the old copy in $old was left in place; delete it once you have checked the new one. It is no longer read."
@@ -922,4 +1068,29 @@ persist_migrate() {
     echo "[addon][ERROR] copy from $old to $new failed - will retry on the next start"
     return 1
   fi
+}
+
+# persist_reject_specials PATH...: defense in depth for a persisted tree whose
+# marker already exists (an older build's import did not reject symlinks/FIFOs,
+# and /config can be written by other add-ons). A symlink or other non-regular
+# entry at a path run.sh sources, executes or reads as root is removed before
+# it can be used; plain directories and regular files are kept untouched.
+persist_reject_specials() {
+  local p
+  for p in "$@"; do
+    if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ] && [ ! -d "$p" ]; }; then
+      echo "[addon][WARN] $p is not a regular file (symlink/FIFO/device) - refusing to use it and removing it" >&2
+      rm -rf "$p" 2>/dev/null || true
+    fi
+  done
+  return 0
+}
+
+# keyfile_value FILE: the OLLAMA_API_KEY= line of FILE with any trailing CR
+# removed. A key endpoint behind a CRLF proxy would otherwise persist and
+# re-export a value ending in CR, which Go's net/http refuses as a header
+# value; a stored CR then differs from the cleaned value, so the caller's
+# comparison notices it and rewrites the file.
+keyfile_value() {
+  grep -m1 '^OLLAMA_API_KEY=' "$1" 2>/dev/null | tr -d '\r'
 }
