@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.114] - 2026-12-07
+
+### Build
+
+- Automatic version bump for build `7426204`.
+- crush 0.104.0 -> 0.105.0;ha CLI 6.0.0 -> 6.1.1
+
 ## [1.0.113] - 2026-12-06
 
 ### Security
