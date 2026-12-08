@@ -1,16 +1,28 @@
 # HASSCrush
 
-**Charm [Crush](https://github.com/charmbracelet/crush) — the terminal-first AI agent — in your Home Assistant sidebar.**
+Charm [Crush](https://github.com/charmbracelet/crush), a terminal AI coding agent, in your Home Assistant sidebar.
 
-Full documentation: **[DOCS.md](DOCS.md)** (also available as the add-on's Documentation tab) and
-the repo root [README.md](../README.md).
+Install steps, all options and usage are in **[DOCS.md](DOCS.md)** (also shown in the add-on's **Documentation** tab) and the repository [README.md](../README.md).
 
-## What's in this folder
+## Files in this folder
 
-- `config.yaml` — add-on definition (options + schema)
-- `Dockerfile`, `rootfs/run.sh` — build + startup
-- `rootfs/lib.sh` — helper functions used by `run.sh` (unit-tested)
-- `rootfs/touchbar.js` — the on-screen key bar and copy/paste helpers for the web terminal
-- `DOCS.md` — full usage documentation
-- `icon.png` / `logo.png` — icons
-- `translations/en.yaml` — options UI labels
+| File | Contents |
+|---|---|
+| `config.yaml` | Add-on definition: options and their schema. |
+| `Dockerfile`, `build.yaml` | Image build. |
+| `rootfs/run.sh` | Start-up script. |
+| `rootfs/lib.sh` | Helper functions used by `run.sh`. |
+| `rootfs/touchbar.js` | On-screen key bar and copy/paste helpers for the web terminal. |
+| `apparmor.txt` | AppArmor profile. |
+| `translations/en.yaml` | Option labels and descriptions shown in Home Assistant. |
+| `DOCS.md` | Full documentation. |
+| `CHANGELOG.md` | Release notes. |
+| `icon.png`, `logo.png` | Icons. |
+
+## A note on AI assistance
+
+Parts of this project — code, configuration, and documentation — were written with the help of generative AI. Everything in here was reviewed, tested, and corrected by a human before being committed; nothing was accepted on the model's say-so.
+
+## License
+
+BSD 2-Clause — see [LICENSE](../LICENSE).

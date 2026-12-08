@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.115] - 2026-12-08
+
+### Changed
+- **Model settings are no longer written on first start.** Earlier versions
+  appended `CRUSH_LARGE_MODEL`, `CRUSH_SMALL_MODEL` and `CRUSH_DEEP_MODEL` to
+  `/config/crushdata/env`, and those values then overrode the Configuration
+  tab on every later start. The add-on now uses the Configuration tab. Set
+  those variables in the env file or the environment only when you want them
+  to take precedence. If an earlier version wrote the lines, delete them to
+  return to the Configuration tab.
+
 ## [1.0.114] - 2026-12-07
 
 ### Build

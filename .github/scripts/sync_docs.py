@@ -7,9 +7,9 @@ They differed only in the logo path, and every prose edit had to be made twice
 by hand.
 
 charm-crush/DOCS.md is the source. README.md is generated from it with the
-add-on-relative `logo.png` rewritten to the repo-relative path. Run with
-`--check` in CI: it exits nonzero when README.md is stale. Run with `--write`
-after editing DOCS.md.
+add-on-relative paths (`logo.png`, `../LICENSE`) rewritten to their
+repo-relative forms. Run with `--check` in CI: it exits nonzero when README.md
+is stale. Run with `--write` after editing DOCS.md.
 
 Usage: sync_docs.py [--check|--write]
 """
@@ -22,12 +22,15 @@ DOCS = os.path.join(ROOT, "charm-crush", "DOCS.md")
 README = os.path.join(ROOT, "README.md")
 ADDON_LOGO = 'src="logo.png"'
 REPO_LOGO = 'src="charm-crush/logo.png"'
+ADDON_LICENSE = '](../LICENSE)'
+REPO_LICENSE = '](LICENSE)'
 
 
 def render(docs):
     if ADDON_LOGO not in docs:
         raise ValueError('DOCS.md no longer contains %s - update sync_docs.py' % ADDON_LOGO)
-    return docs.replace(ADDON_LOGO, REPO_LOGO, 1)
+    return (docs.replace(ADDON_LOGO, REPO_LOGO, 1)
+                .replace(ADDON_LICENSE, REPO_LICENSE, 1))
 
 
 def main(argv):
@@ -52,8 +55,8 @@ def main(argv):
         return
     if actual != expected:
         sys.exit("README.md is stale: it must be charm-crush/DOCS.md with "
-                 'src="logo.png" rewritten to src="charm-crush/logo.png"; '
-                 "run python3 .github/scripts/sync_docs.py --write")
+                 'src="logo.png" and ../LICENSE rewritten to the repo-relative '
+                 "paths; run python3 .github/scripts/sync_docs.py --write")
     print("README.md matches charm-crush/DOCS.md")
 
 

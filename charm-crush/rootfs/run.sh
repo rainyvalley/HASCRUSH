@@ -972,52 +972,11 @@ if [ "$TP_ACTIVE" = 1 ]; then
     esac
   done
 fi
-# ── one-time default-model override (2026-11) ───────────────────────────
-# /data/options.json is the Supervisor's snapshot of the saved options and is
-# regenerated on every start, so an edit there lasts one boot. The default is
-# written ONCE into the add-on's env file ($ENV_FILE): a CRUSH_* default there
-# outranks the Configuration tab on every later start. To choose another model,
-# edit or remove those lines. An existing CRUSH_* value (environment or file)
-# is never touched, and provider=third_party is skipped (its slots were
-# remapped to a service that has no such id).
-MODEL_DEFAULT_ID="ollama-cloud/deepseek-v4.1-flash:1017"
-MODEL_DEFAULT_MARKER="$PERSIST_DIR/.model-default-1017"
-if [ "$TP_ACTIVE" != 1 ] && [ ! -e "$MODEL_DEFAULT_MARKER" ]; then
-  _md_new=""
-  _md_forced=0
-  for _md_slot in large small deep; do
-    case "$_md_slot" in
-      large) _md_var=CRUSH_LARGE_MODEL ;;
-      small) _md_var=CRUSH_SMALL_MODEL ;;
-      deep)  _md_var=CRUSH_DEEP_MODEL ;;
-    esac
-    # a value already present (env or env file) is the operator's own default
-    [ -n "${!_md_var:-}" ] && continue
-    _md_new="${_md_new}${_md_var}=${MODEL_DEFAULT_ID}"$'\n'
-    _md_forced=1
-    case "$_md_slot" in
-      large) LARGE_MODEL=$MODEL_DEFAULT_ID ;;
-      small) SMALL_MODEL=$MODEL_DEFAULT_ID ;;
-      deep)  DEEP_MODEL=$MODEL_DEFAULT_ID ;;
-    esac
-  done
-  if [ -n "$_md_new" ]; then
-    # private file: it also carries secrets from the user's own env lines
-    ( umask 077; {
-        # The user's file may not end in a newline (printf-generated, restored
-        # from a backup); without this the first comment below fuses onto the
-        # last KEY=VALUE line, the value grammar rejects it and that setting is
-        # lost on every later boot.
-        env_ensure_newline "$ENV_FILE"
-        printf '# One-time default-model override written by the 1.0.53 update.\n'
-        printf '# CRUSH_* defaults outrank the Configuration tab; edit or remove\n'
-        printf '# these lines to choose a different model.\n'
-        printf '%s' "$_md_new"
-      } >> "$ENV_FILE" )
-    echo "[addon] default model set to $MODEL_DEFAULT_ID (saved in $ENV_FILE - edit it to change)"
-  fi
-  : > "$MODEL_DEFAULT_MARKER"
-fi
+# ── model slots ────────────────────────────────────────────────────────────
+# No default is written on first start: the model slots come from the
+# Configuration tab (or from CRUSH_LARGE_MODEL / CRUSH_SMALL_MODEL /
+# CRUSH_DEEP_MODEL in the environment or the add-on's env file, which take
+# precedence). Nothing is appended to the env file here.
 apply_model_slot large "$LARGE_MODEL"
 apply_model_slot small "$SMALL_MODEL"
 # deep model: register if not already registered (register_deep_model in lib.sh)

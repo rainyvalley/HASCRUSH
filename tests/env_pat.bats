@@ -99,7 +99,7 @@ KEY=v'
 }
 
 @test "env_ensure_newline lets an appended block keep the last existing variable" {
-  # run.sh appends the one-time default-model block to the user's env file. A
+  # A caller that appends to the user's env file uses this helper first: a
   # file written without a final newline used to fuse the first comment onto
   # the last KEY=VALUE line, which env_file_clean then rejects (permanent loss).
   unset OLLAMA_API_KEY CRUSH_CONFIG_URL CRUSH_LARGE_MODEL
@@ -110,12 +110,6 @@ KEY=v'
   [ -z "$BAD" ]
   grep -qx 'CRUSH_CONFIG_URL=https://example.invalid/rc' "$TMP/clean"
   grep -qx 'CRUSH_LARGE_MODEL=ollama-cloud/x' "$TMP/clean"
-  # The production append block must call the helper before its first comment;
-  # the simulation above would still pass with the call missing from run.sh.
-  R="$(dirname "$LIB")/run.sh"
-  n=$(grep -n 'env_ensure_newline "\$ENV_FILE"' "$R" | head -1 | cut -d: -f1)
-  c=$(grep -n 'One-time default-model override written by the 1.0.53 update' "$R" | head -1 | cut -d: -f1)
-  [ -n "$n" ] && [ -n "$c" ] && [ "$n" -lt "$c" ]
 }
 
 @test "env_ensure_newline is a no-op for an empty file or one already ending in a newline" {
