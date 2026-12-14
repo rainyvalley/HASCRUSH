@@ -99,9 +99,9 @@ RUN set -eux; \
 # Asset naming: crush_<ver>_Linux_<arch>.tar.gz with the binary at
 # crush_<ver>_Linux_<arch>/crush inside. The .apk files are alpine packages
 # (arch names x86_64/aarch64) — an alternative install path.
-ARG CRUSH_VERSION=0.105.0
-ARG CRUSH_SHA256_X86_64=6ead7a88f2e947213ce80e4cbd3fe39bfabf30de28c1244d81ac05bd38f2e1ad
-ARG CRUSH_SHA256_ARM64=3c722c66f374e6fe73c5ecea315eccb261e5ac1e61248fe5c8b583fb8e5292a9
+ARG CRUSH_VERSION=1.0.0
+ARG CRUSH_SHA256_X86_64=0f4b5c737e080a6d85dacc7b947523198732b543c89d98b686bf7a1d5dabb99e
+ARG CRUSH_SHA256_ARM64=5fa575b79f7546bf6a953b3077effd2026c30825ade12c0dfc67150eeff9ab3e
 RUN set -eux; \
     case "${BUILD_ARCH}" in \
         amd64) CRUSH_ARCH="x86_64"; CRUSH_SHA256="${CRUSH_SHA256_X86_64}" ;; \
