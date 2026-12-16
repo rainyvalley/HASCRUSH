@@ -7,6 +7,7 @@
 # one copy drifts; edit this file first, then run the checker to see the rest.
 #
 # One model id per line. Blank lines and lines starting with '#' are ignored.
+ollama-cloud/deepseek-v4.1-flash:1214
 ollama-cloud/deepseek-v4.1-flash:1017
 ollama-cloud/deepseek-v4.1-flash
 ollama-cloud/glm-5.3-flash

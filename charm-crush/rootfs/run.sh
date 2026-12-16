@@ -384,15 +384,16 @@ if [ -n "$LOCAL_OLLAMA_URL" ]; then
 provider add ollama-local --type ollama --base-url "$LOCAL_OLLAMA_URL" --discover-models true
 fi
 
-# Default = DeepSeek V4.1 Flash (the :1017 build ollama.com serves) with
+# Default = DeepSeek V4.1 Flash (the :1214 build ollama.com serves) with
 # thinking (effort high = model-decided depth). The same model fills the daily
 # and helper slots. crush_reasoning_effort changes the daily slot only. The
 # "deep" model is registered for the picker but is not a slot.
-model add ollama-cloud/deepseek-v4.1-flash:1017 --name "DeepSeek V4.1 Flash" --context-window 1048576 --default-max-tokens 131072 --can-reason true --supports-images true --reasoning-effort high --price-input 0.3 --price-output 1.2
-model large ollama-cloud/deepseek-v4.1-flash:1017 --reasoning-effort high
-model small ollama-cloud/deepseek-v4.1-flash:1017 --reasoning-effort high
+model add ollama-cloud/deepseek-v4.1-flash:1214 --name "DeepSeek V4.1 Flash" --context-window 1048576 --default-max-tokens 131072 --can-reason true --supports-images true --reasoning-effort high --price-input 0.3 --price-output 1.2
+model large ollama-cloud/deepseek-v4.1-flash:1214 --reasoning-effort high
+model small ollama-cloud/deepseek-v4.1-flash:1214 --reasoning-effort high
 
 # Picker alternatives (pick them via / in the TUI):
+model add ollama-cloud/deepseek-v4.1-flash:1017 --name "DeepSeek V4.1 Flash (:1017)" --context-window 1048576 --default-max-tokens 131072 --can-reason true --supports-images true --reasoning-effort high --price-input 0.3 --price-output 1.2
 model add ollama-cloud/deepseek-v4.1-flash --name "DeepSeek V4.1 Flash (untagged)" --context-window 1048576 --default-max-tokens 131072 --can-reason true --supports-images true --reasoning-effort high --price-input 0.3 --price-output 1.2
 model add ollama-cloud/glm-5.3-flash --name "GLM 5.3 Flash" --context-window 1048576 --default-max-tokens 131072 --can-reason true --reasoning-effort high --price-input 0.15 --price-output 0.5
 model add ollama-cloud/glm-5.3 --name "GLM 5.3" --context-window 1000000 --default-max-tokens 128000 --can-reason true --reasoning-effort max --price-input 1.4 --price-output 4.4
@@ -961,7 +962,7 @@ if [ "$TP_ACTIVE" = 1 ]; then
   # third-party service
   for _s in "$LARGE_MODEL" "$SMALL_MODEL" "$DEEP_MODEL"; do
     case "$_s" in
-      "$TPID"/deepseek-v4.1-flash:1017|"$TPID"/deepseek-v4.1-flash|"$TPID"/glm-5.3-flash|"$TPID"/glm-5.3|"$TPID"/kimi-k3|"$TPID"/gemma4:31b|ollama-local/*)
+      "$TPID"/deepseek-v4.1-flash:1214|"$TPID"/deepseek-v4.1-flash:1017|"$TPID"/deepseek-v4.1-flash|"$TPID"/glm-5.3-flash|"$TPID"/glm-5.3|"$TPID"/kimi-k3|"$TPID"/gemma4:31b|ollama-local/*)
         # ollama-local is registered independently of the provider mode
         # whenever local_ollama_url is set, so a local slot only names a model
         # the service lacks when that URL is unset.

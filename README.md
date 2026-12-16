@@ -62,17 +62,17 @@ Set these in the add-on's **Configuration** tab, then restart the add-on.
 
 | Option | Default | What it does |
 |---|---|---|
-| `crush_large_model` | `ollama-cloud/deepseek-v4.1-flash:1017` | Main model, chosen from a list. |
+| `crush_large_model` | `ollama-cloud/deepseek-v4.1-flash:1214` | Main model, chosen from a list. |
 | `crush_large_model_custom` | empty | Any model id. Overrides the list when set. |
-| `crush_small_model` | `ollama-cloud/deepseek-v4.1-flash:1017` | Helper model for titles and summaries, chosen from a list. |
+| `crush_small_model` | `ollama-cloud/deepseek-v4.1-flash:1214` | Helper model for titles and summaries, chosen from a list. |
 | `crush_small_model_custom` | empty | Any model id. Overrides the list when set. |
-| `crush_deep_model` | `ollama-cloud/deepseek-v4.1-flash:1017` | Extra model added to the picker for hard problems. Crush uses it only when you select it. |
+| `crush_deep_model` | `ollama-cloud/deepseek-v4.1-flash:1214` | Extra model added to the picker for hard problems. Crush uses it only when you select it. |
 | `crush_deep_model_custom` | empty | Any model id. Overrides the list when set. |
 | `crush_reasoning_effort` | `high` | Thinking effort for the main model: `low`, `high` or `max`. |
 | `crush_discover_models` | `true` | Add every model your providers offer to the picker. Set `false` to show only models listed in the config. |
 
 - A model id has the form `provider/model` and may contain letters, digits and `. _ : / @ + -`.
-- The lists offer `ollama-cloud/deepseek-v4.1-flash:1017`, `ollama-cloud/deepseek-v4.1-flash`, `ollama-cloud/glm-5.3-flash`, `ollama-cloud/glm-5.3`, `ollama-cloud/kimi-k3` and `ollama-cloud/gemma4:31b`.
+- The lists offer `ollama-cloud/deepseek-v4.1-flash:1214`, `ollama-cloud/deepseek-v4.1-flash:1017`, `ollama-cloud/deepseek-v4.1-flash`, `ollama-cloud/glm-5.3-flash`, `ollama-cloud/glm-5.3`, `ollama-cloud/kimi-k3` and `ollama-cloud/gemma4:31b`.
 - For a model on your own Ollama server, use a **Custom** field, for example `ollama-local/<model-tag>`.
 
 **Model defaults:** the three model slots come from the Configuration tab. `CRUSH_LARGE_MODEL`, `CRUSH_SMALL_MODEL` and `CRUSH_DEEP_MODEL` set in the add-on's environment or env file take precedence over it. The add-on does not write model settings on first start. If an earlier version put those lines in `/config/crushdata/env`, delete them to go back to the Configuration tab. See [Files](#files).

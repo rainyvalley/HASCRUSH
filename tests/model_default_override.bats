@@ -22,12 +22,17 @@ RUN="$REPO/charm-crush/rootfs/run.sh"
   ! grep -qF '>> "$ENV_FILE"' "$RUN"
 }
 
-@test "config.yaml offers the :1017 model in all three picklists" {
+@test "config.yaml offers the :1214 model in all three picklists" {
   CFG="$REPO/charm-crush/config.yaml"
+  for slot in large small deep; do
+    grep -qE "^  crush_${slot}_model: list\\(.*ollama-cloud/deepseek-v4\\.1-flash:1214" "$CFG"
+  done
+  grep -qF 'crush_large_model: "ollama-cloud/deepseek-v4.1-flash:1214"' "$CFG"
+  # The previous tagged build stays selectable so a saved option value from an
+  # earlier install remains valid.
   for slot in large small deep; do
     grep -qE "^  crush_${slot}_model: list\\(.*ollama-cloud/deepseek-v4\\.1-flash:1017" "$CFG"
   done
-  grep -qF 'crush_large_model: "ollama-cloud/deepseek-v4.1-flash:1017"' "$CFG"
 }
 
 @test "the model picklists name no local model and the local URL defaults blank" {

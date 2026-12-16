@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.117] - 2026-12-16
+
+### Changed
+- **Default model is now `ollama-cloud/deepseek-v4.1-flash:1214`** for the
+  Daily, Helper and Deep slots on new installs. Existing installs keep the slot
+  saved in their Configuration tab; select `:1214` there to switch. The `:1017`
+  build stays on the picklists, so a slot saved by an earlier version keeps
+  resolving.
+
 ## [1.0.116] - 2026-12-14
 
 ### Build
