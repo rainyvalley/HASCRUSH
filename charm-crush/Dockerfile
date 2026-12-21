@@ -99,9 +99,9 @@ RUN set -eux; \
 # Asset naming: crush_<ver>_Linux_<arch>.tar.gz with the binary at
 # crush_<ver>_Linux_<arch>/crush inside. The .apk files are alpine packages
 # (arch names x86_64/aarch64) — an alternative install path.
-ARG CRUSH_VERSION=1.0.0
-ARG CRUSH_SHA256_X86_64=0f4b5c737e080a6d85dacc7b947523198732b543c89d98b686bf7a1d5dabb99e
-ARG CRUSH_SHA256_ARM64=5fa575b79f7546bf6a953b3077effd2026c30825ade12c0dfc67150eeff9ab3e
+ARG CRUSH_VERSION=1.1.0
+ARG CRUSH_SHA256_X86_64=240c0f0635f2817432b57e9decdbb3b55e14fd0716ae51c25b7165993a4233b9
+ARG CRUSH_SHA256_ARM64=91c386a23ee64420ec772f23f0db3b22c6964a3186595b1afdac2703500639d2
 RUN set -eux; \
     case "${BUILD_ARCH}" in \
         amd64) CRUSH_ARCH="x86_64"; CRUSH_SHA256="${CRUSH_SHA256_X86_64}" ;; \
@@ -123,9 +123,9 @@ RUN set -eux; \
 # records for each release asset (releases API "digest" field); upstream ships
 # no checksum file of its own. Refreshed weekly by
 # .github/workflows/update-pins.yml (version and BOTH hashes move together).
-ARG HA_CLI_VERSION=6.1.1
-ARG HA_CLI_SHA256_AMD64=15abe91b943025a0625e2d1cef3b38d04249e4d27dc00a315db3098c05f9533e
-ARG HA_CLI_SHA256_AARCH64=750115a682e84445573461e3c6b6291fbf7076afd762361ee94a4317f4024ce5
+ARG HA_CLI_VERSION=6.2.0
+ARG HA_CLI_SHA256_AMD64=ab21ef90a4f3b1f3425a81f10555b87cb94aa6ddc00651924af02f82dd0898a6
+ARG HA_CLI_SHA256_AARCH64=3ab09aeb4d11b359759ce298133de509eeba7e8a02193256652c3e1d6934480f
 RUN case "${BUILD_ARCH}" in \
         amd64) HA_SHA256="${HA_CLI_SHA256_AMD64}" ;; \
         aarch64) HA_SHA256="${HA_CLI_SHA256_AARCH64}" ;; \
