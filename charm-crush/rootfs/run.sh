@@ -290,7 +290,7 @@ Log levels: \`debug\` < \`info\` < \`warning\` < \`error\`. \`_LOGGER.debug()\` 
 is invisible unless debug logging is enabled in configuration.yaml.
 EOF
 else
-  inject_limits
+  inject_limits || true
 fi
 
 # ── charset validators (safe_url / safe_text / val_check) ────────────────
@@ -505,19 +505,19 @@ fi
 DISCOVER_MODELS="${CRUSH_DISCOVER_MODELS:-${_oopts[7]:-true}}"
 case "$DISCOVER_MODELS" in false|0|no) DISCOVER_MODELS=false ;; *) DISCOVER_MODELS=true ;; esac
 if [ "$DISCOVER_MODELS" = false ]; then
-  discover_models_apply false
+  discover_models_apply false || true
   echo "[addon] model auto-discovery disabled (crush_discover_models=false) - picker shows only hand-registered models"
 elif [ "$CRUSHRC_FETCHED" != "1" ] \
    && grep -q '^# Built-in fallback crushrc' "$crushrc" 2>/dev/null \
    && grep -q -- '--discover-models false' "$crushrc" 2>/dev/null; then
   # an earlier start with discovery off left `false` in the persisted rc: flip it back
-  discover_models_apply true
+  discover_models_apply true || true
   echo "[addon] model auto-discovery enabled on the existing fallback crushrc"
 elif [ "$CRUSHRC_FETCHED" != "1" ] \
    && grep -q '^# Built-in fallback crushrc' "$crushrc" 2>/dev/null \
    && ! grep -q -- '--discover-models' "$crushrc" 2>/dev/null; then
   # legacy fallback rc written before discovery existed: add the flag in place
-  discover_models_apply true
+  discover_models_apply true || true
   echo "[addon] model auto-discovery enabled on the existing fallback crushrc"
 fi
 
@@ -713,7 +713,7 @@ mcp_token_fetch() {
 # - including a template's mem0 line for crush_config_url users.
 MCP_JSON="${MCP_SERVERS:-${_oopts[11]:-}}"
 MCP_JSON="${MCP_JSON:-[]}"   # the add-on's default mcp_servers option is "", not a JSON array
-mcp_sanitize
+mcp_sanitize || true
 # one validity check shared by the three uses below (loop, invalid-JSON warn,
 # legacy mem0 scan): did jq parse the text as a JSON array?
 MCP_JSON_VALID=0
@@ -807,12 +807,12 @@ if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
         # variable and a later VALID a_b entry was skipped.
         mcp_token_claim "$MCP_NAME" || continue
         export "${MCP_TOKVAR}=${MCP_TOK}"
-        mcp_remove "$MCP_NAME"
+        mcp_remove "$MCP_NAME" || true
         printf 'mcp add %s --type http --url "%s" --header Authorization "Bearer $%s"\n' "$MCP_NAME" "$MCP_URL" "$MCP_TOKVAR" >> "$crushrc"
       else
         # no token resolves: still wire the server (LAN servers may not need
         # auth) - same posture as mem0's token fetch failure
-        mcp_remove "$MCP_NAME"
+        mcp_remove "$MCP_NAME" || true
         printf 'mcp add %s --type http --url "%s"\n' "$MCP_NAME" "$MCP_URL" >> "$crushrc"
         [ -n "$MCP_TOK_URL" ] && echo "[addon][WARN] mcp_servers '$MCP_NAME': token_url yielded nothing - added without auth header"
       fi
@@ -890,7 +890,7 @@ if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
         [ -n "$MCP_TOK_URL" ] && echo "[addon][WARN] mcp_servers '$MCP_NAME': token_url yielded nothing - added WITHOUT the token gate (a gated bridge will close this relay)" >&2
       fi
       [ -n "$MCP_TIMEOUT" ] && MCP_RC="$MCP_RC --timeout $MCP_TIMEOUT"
-      mcp_remove "$MCP_NAME"
+      mcp_remove "$MCP_NAME" || true
       printf '%s\n' "$MCP_RC" >> "$crushrc"
     fi
     # Counted only here, at the end of the body: every `continue` above is a
@@ -902,7 +902,7 @@ if [ "$MCP_JSON_VALID" = 1 ] && [ "$MCP_JSON" != "[]" ]; then
   # half-line it could emit (a newline surviving the strips above would
   # split tokens - "unknown flag 252:3010") lands in the rc unrepaired.
   # Re-sanitize the rc we just wrote.
-  mcp_sanitize
+  mcp_sanitize || true
 elif [ "$MCP_JSON_VALID" != 1 ]; then
   echo "[addon][WARN] mcp_servers is not a valid JSON array - ignored (template mcp lines unchanged)"
 fi
@@ -933,7 +933,7 @@ if [ -n "$LEGACY_MEM0_URL" ]; then
   fi
   if [ "$MCP_HAS_MEM0" != "1" ]; then
     echo "[addon][NOTICE] mem0_mcp_url option is retired - add a \"mem0\" entry to the mcp_servers JSON (url + token_url/token); removing any stale mem0 line"
-    mcp_remove mem0
+    mcp_remove mem0 || true
   fi
 fi
 # Tokens referenced by generated mcp lines ride the environment into crush's
@@ -978,15 +978,15 @@ fi
 # Configuration tab (or from CRUSH_LARGE_MODEL / CRUSH_SMALL_MODEL /
 # CRUSH_DEEP_MODEL in the environment or the add-on's env file, which take
 # precedence). Nothing is appended to the env file here.
-apply_model_slot large "$LARGE_MODEL"
-apply_model_slot small "$SMALL_MODEL"
+apply_model_slot large "$LARGE_MODEL" || true
+apply_model_slot small "$SMALL_MODEL" || true
 # deep model: register if not already registered (register_deep_model in lib.sh)
 if [ -n "$DEEP_MODEL" ]; then
   if ! safe_model_id "$DEEP_MODEL"; then
     echo "[addon][WARN] crush_deep_model failed charset validation (letters, digits and . _ : / @ + - only) - deep model not registered" >&2
     DEEP_MODEL=""
   else
-    register_deep_model "$DEEP_MODEL"
+    register_deep_model "$DEEP_MODEL" || true
   fi
 fi
 
@@ -995,7 +995,7 @@ if [ -n "$EFFORT" ]; then
     low|high|max)
       # the DAILY (large) slot only: the helper (small) slot does titles and
       # summaries and keeps its own, cheaper effort
-      apply_reasoning_effort large "$EFFORT"
+      apply_reasoning_effort large "$EFFORT" || true
       ;;
     *)
       echo "[addon][WARN] crush_reasoning_effort: '$EFFORT' not low|high|max - ignored"

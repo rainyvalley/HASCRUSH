@@ -94,11 +94,24 @@ EOF
 }
 
 @test "mcp_sanitize leaves the crushrc intact, fails, and removes its temp file when it cannot stage" {
-  printf 'mcp add x --type http --url "http://m"\nmodel large glm\n' > "$crushrc"
+  # Corrected contract: sanitize early-exits (no write) when there is nothing
+  # to repair, so the fixture must actually contain an orphaned fragment to
+  # exercise the staging path.
+  printf 'mcp add x --type http --url "http://m"\n  --args orphan\nmodel large glm\n' > "$crushrc"
   mkdir "$crushrc.new"          # cp onto a directory must fail
   run mcp_sanitize
   [ "$status" -ne 0 ]
   [ "$(cat "$crushrc")" = 'mcp add x --type http --url "http://m"
+  --args orphan
 model large glm' ]
   [ ! -e "/tmp/mcp_sanitize.$$" ]
+}
+
+@test "mcp_sanitize is a no-op without rewriting when there is nothing to repair" {
+  printf 'mcp add x --type http --url "http://m"\nmodel large glm\n' > "$crushrc"
+  before=$(stat -c %Y "$crushrc")
+  mcp_sanitize
+  [ "$(cat "$crushrc")" = 'mcp add x --type http --url "http://m"
+model large glm' ]
+  [ "$(stat -c %Y "$crushrc")" = "$before" ]
 }

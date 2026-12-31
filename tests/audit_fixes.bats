@@ -672,3 +672,18 @@ load_ollama_key_fetch() {
   # and nothing still offers an npx-based MCP server as an example
   ! grep -riE '"(command|args)"[^]}]*npx' "$REPO/charm-crush/DOCS.md"
 }
+
+
+@test "run.sh guards crushrc helper calls so a graceful failure cannot abort startup" {
+  R="$REPO/charm-crush/rootfs/run.sh"
+  for call in 'inject_limits' 'discover_models_apply false' 'discover_models_apply true' \
+              'mcp_sanitize' 'mcp_remove "$MCP_NAME"' 'mcp_remove mem0' \
+              'apply_model_slot large "$LARGE_MODEL"' 'apply_model_slot small "$SMALL_MODEL"' \
+              'register_deep_model "$DEEP_MODEL"' 'apply_reasoning_effort large "$EFFORT"'; do
+    # every invocation line must end in `|| true` (no bare call under set -e)
+    grep -F "$call" "$R" | grep -q '|| true' || {
+      echo "unguarded call: $call"
+      return 1
+    }
+  done
+}

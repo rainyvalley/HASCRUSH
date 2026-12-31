@@ -348,6 +348,17 @@ _mcp_rewrite() {
     sanitize) tmp=/tmp/mcp_sanitize.$$ ;;
     *) return 2 ;;
   esac
+  # Fast early exit: do not rescan (and rewrite) the whole rc when there is
+  # nothing for this pass to change. Only take it when the full pass would be
+  # a byte-for-byte no-op (plain LF-terminated file, no CR, final newline).
+  if [ -f "$crushrc" ] && ! grep -q "$CR" "$crushrc" \
+     && { [ ! -s "$crushrc" ] || [ -z "$(tail -c 1 "$crushrc")" ]; }; then
+    if [ "$mode" = remove ]; then
+      grep -qF "mcp add $name" "$crushrc" || return 0
+    else
+      grep -qE '^[[:space:]]*(--args|--command|--timeout|--header|--url|--env)([[:space:]]|$)|\\[[:space:]]*$' "$crushrc" || return 0
+    fi
+  fi
   : > "$tmp"
   # the `|| [ -n ... ]` guard: bash read returns nonzero on a final line with
   # no trailing newline and the while body would silently DROP it - a crushrc
@@ -511,8 +522,32 @@ apply_model_slot() {
     echo "[addon][WARN] crush_${1}_model failed charset validation (letters, digits and . _ : / @ + - only) - slot left unchanged" >&2
     return 0
   fi
-  if grep -qE "^model $1 " "$crushrc" 2>/dev/null; then
-    sed -i "s#^model $1 [^ ]*#model $1 $2#" "$crushrc"
+  # Match an indented slot line too (a template may wrap it in an if-block)
+  # and replace only the model-id field, preserving indentation and trailing
+  # flags (e.g. --reasoning-effort). The old ^model anchor missed indented
+  # lines and appended a second bare slot line.
+  local lineno
+  lineno=$(grep -nE "^[[:space:]]*model ${1}( |$)" "$crushrc" 2>/dev/null | head -1 | cut -d: -f1)
+  if [ -n "$lineno" ]; then
+    APPLY_LINE="$lineno" APPLY_SLOT="$1" APPLY_MODEL="$2" awk '
+      function rewrite(line, slot, newid,   re, pre, rest) {
+        re = "^[[:space:]]*model[[:space:]]+" slot "[[:space:]]+"
+        if (match(line, re)) {
+          pre = substr(line, 1, RLENGTH)
+          rest = substr(line, RLENGTH + 1)
+          if (rest ~ /^[^[:space:]]+/) sub(/^[^[:space:]]+/, newid, rest)
+          else rest = newid (rest == "" ? "" : " " rest)
+          return pre rest
+        }
+        re = "^[[:space:]]*model[[:space:]]+" slot "[[:space:]]*$"
+        if (match(line, re)) return substr(line, 1, RLENGTH) " " newid
+        return line
+      }
+      NR == ENVIRON["APPLY_LINE"] { print rewrite($0, ENVIRON["APPLY_SLOT"], ENVIRON["APPLY_MODEL"]); next }
+      { print }' "$crushrc" > "$crushrc.tmp.$$" && mv -f "$crushrc.tmp.$$" "$crushrc" || {
+        rm -f "$crushrc.tmp.$$"
+        return 1
+      }
   else
     printf '\nmodel %s %s\n' "$1" "$2" >> "$crushrc"
   fi

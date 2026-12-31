@@ -34,3 +34,17 @@ teardown() { teardown_tmp; }
   [[ "$output" == *"failed charset validation"* ]]
   [[ "$(cat "$crushrc")" == "$before" ]]
 }
+
+@test "apply_model_slot rewrites an indented slot line preserving indent and trailing flags" {
+  printf 'if true; then\n  model large glm-4.7 --reasoning-effort high\nfi\n' > "$crushrc"
+  apply_model_slot large ollama-cloud/glm-5.3
+  grep -qxF '  model large ollama-cloud/glm-5.3 --reasoning-effort high' "$crushrc"
+  [ "$(grep -cE '^[[:space:]]*model large( |$)' "$crushrc")" -eq 1 ]
+}
+
+@test "apply_model_slot does not duplicate an indented slot line" {
+  printf '  model small glm-4.5-air\n' > "$crushrc"
+  apply_model_slot small qwen3-vl:4b-instruct
+  [ "$(grep -c 'model small' "$crushrc")" -eq 1 ]
+  grep -qxF '  model small qwen3-vl:4b-instruct' "$crushrc"
+}
